@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Env
+.venv/
+env/
+venv/
+ENV/
+.env
+
+# Logs
+logs/
+*.log
+
+# Backend data & models (generated)
+backend/app/data/*.csv
+backend/app/data/*.json
+backend/app/models/*.joblib
+backend/app/models/*.pkl
+
+# Pytest cache
+.pytest_cache/
+
+# VS / .NET
+.vs/
+*.user
+*.suo
+frontend/CommodityPredictorUI/bin/
+frontend/CommodityPredictorUI/obj/
+*.dll
+*.exe
+*.pdb
+
+# Node/JS (if any)
+node_modules/
+dist/
+build/
+
+# Editors
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
