@@ -6,7 +6,7 @@ A full-stack application for predicting commodity prices using a **modular Pytho
 
 ## Project Structure
 
-'''
+```
 CommodityPredictor/
 ├── backend/
 │   ├── app/
@@ -29,7 +29,7 @@ CommodityPredictor/
 │
 ├── .gitignore
 └── README.md
-'''
+```
 
 ---
 
