@@ -32,11 +32,29 @@ frontend/CommodityPredictorUI/obj/
 *.dll
 *.exe
 *.pdb
+*.userosscache
+*.sln.docstates
 
-# Node/JS (if any)
-node_modules/
-dist/
-build/
+# Test output
+**/TestResults/
+*.trx
+TestResult.xml
+coverage*.xml
+.coverage
+.coveragejson
+
+# Build output
+**/bin/
+**/obj/
+artifacts/
+publish/
+out/
+
+# NuGet
+*.nupkg
+*.snupkg
+packages/
+.nuget/
 
 # Editors
 .vscode/

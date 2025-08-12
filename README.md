@@ -1,6 +1,16 @@
-# CommodityPredictor
+# CommodityPredictor – WPF Frontend + FastAPI Backend
 
 A full-stack application for predicting commodity prices using a **modular Python/FastAPI backend** with machine learning and a **modern WPF C# frontend** for visualisation.
+
+---
+
+## Overview
+
+- **Frontend**: WPF (.NET 8), MVVM skeleton
+  - Single view: **AnalysisView** (upload CSV -> train QRF -> predict by date)
+  - Base building blocks: 'BaseVM' (INotifyPropertyChanged) and 'BaseUI' (ICommand)
+- **Backend**: FastAPI (runs separately)
+  - Endpoints used: '/upload/', '/train/?model_name=qrf', '/predict/?model_name=qrf&date=YYYY-MM-DD'
 
 ---
 
@@ -8,24 +18,50 @@ A full-stack application for predicting commodity prices using a **modular Pytho
 
 ```
 CommodityPredictor/
+│
 ├── backend/
-│   ├── app/
-│   │   ├── routes/          # API endpoints (upload, train, predict)
-│   │   ├── models/          # Machine learning models (e.g., QRF)
-│   │   ├── services/        # Business logic (model manager, CSV combiner)
-│   │   ├── utils/           # Utility helpers (logging, data loading)
-│   │   └── app.py           # FastAPI application entry point
+│   ├─ app/
+│   │  ├─ routes/                # API endpoints
+│   │  │  ├─ predict.py
+│   │  │  ├─ train.py
+│   │  │  └─ upload.py
+│   │  ├─ models/                # ML models
+│   │  │  └─ qrf_model.py
+│   │  ├─ services/              # Business logic
+│   │  │  ├─ combine_service.py
+│   │  │  └─ model_manager.py
+│   │  ├─ utils/                 # Utility helpers
+│   │  │  ├─ data_loader.py
+│   │  │  └─ log_config.py
+│   │  ├─ utils/                 # Local data storage - CSV and JSON
+│   │  └─ app.py                 # FastAPI application entry point
 │   │
-│   ├── tests/               # CSV test data
-│   ├── units/               # Unit tests for API routes
-│   ├── environment.yml      # Conda environment definition
-│   └── logs/                # Backend logs
+│   ├─ tests/                    # CSV test data (temporary)
+│   ├─ units/                    # Unit tests for API routes
+│   │  └─ test_routes.py
+│   ├─ environment.yml           # Conda environment definition
+│   └─ logs/                     # Backend logs
 │
 ├── frontend/
-│   └── CommodityPredictorUI/   # WPF C# .NET 8 desktop application
-│       ├── MainWindow.xaml     # UI layout
-│       ├── MainWindow.xaml.cs  # UI logic & API connection
-│       └── *.csproj, .sln      # Project files
+│   ├─ CommodityPredictor.sln    # Solution file (references both projects below)
+│   ├─ CommodityPredictorUI/
+│   │  ├─ CommodityPredictorUI.csproj
+│   │  ├─ App.xaml
+│   │  ├─ App.xaml.cs
+│   │  ├─ AssemblyInfo.cs
+│   │  ├─ Base/
+│   │  │  ├─ BaseUI.cs
+│   │  │  └─ BaseVM.cs
+│   │  ├─ ViewModels/
+│   │  │  └─ AnalysisVM.cs
+│   │  └─ Views/
+│   │     ├─ AnalysisView.xaml
+│   │     └─ AnalysisView.xaml.cs
+│   └─ CommodityPredictorUI.Tests/
+│      ├─ CommodityPredictorUI.Tests.csproj
+│      ├─ AnalysisVMTests.cs
+│      ├─ BaseUITests.cs
+│      └─ BaseVMTests.cs
 │
 ├── .gitignore
 └── README.md

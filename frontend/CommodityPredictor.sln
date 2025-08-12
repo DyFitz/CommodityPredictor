@@ -1,0 +1,31 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.36212.18 d17.14
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CommodityPredictorUI.Tests", "CommodityPredictorUI.Tests\CommodityPredictorUI.Tests.csproj", "{4F6620B2-AE38-9D60-3599-C407FCD69273}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "CommodityPredictorUI", "CommodityPredictorUI\CommodityPredictorUI.csproj", "{E729D71F-07E5-1CFE-D45A-6B7399528196}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{4F6620B2-AE38-9D60-3599-C407FCD69273}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4F6620B2-AE38-9D60-3599-C407FCD69273}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4F6620B2-AE38-9D60-3599-C407FCD69273}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4F6620B2-AE38-9D60-3599-C407FCD69273}.Release|Any CPU.Build.0 = Release|Any CPU
+		{E729D71F-07E5-1CFE-D45A-6B7399528196}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{E729D71F-07E5-1CFE-D45A-6B7399528196}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{E729D71F-07E5-1CFE-D45A-6B7399528196}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{E729D71F-07E5-1CFE-D45A-6B7399528196}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {56B31B56-F4A8-41F8-A089-10F2563DCFC9}
+	EndGlobalSection
+EndGlobal
