@@ -26,21 +26,25 @@ CommodityPredictor/
 │   │  │  ├─ train.py
 │   │  │  └─ upload.py
 │   │  ├─ models/                # ML models
+│   │  │  ├─ base_forecast_model.py
+│   │  │  ├─ xgb_model.py
 │   │  │  └─ qrf_model.py
+│   │  ├─ config/                # Model config JSON
+│   │  │  └─ models.json
 │   │  ├─ services/              # Business logic
-│   │  │  ├─ combine_service.py
+│   │  │  ├─ combine_CSV.py
 │   │  │  └─ model_manager.py
 │   │  ├─ utils/                 # Utility helpers
 │   │  │  ├─ data_loader.py
 │   │  │  └─ log_config.py
-│   │  ├─ utils/                 # Local data storage - CSV and JSON
+│   │  ├─ data/                  # Local data storage using UUID
 │   │  └─ app.py                 # FastAPI application entry point
 │   │
-│   ├─ tests/                    # CSV test data (temporary)
-│   ├─ units/                    # Unit tests for API routes
-│   │  └─ test_routes.py
+│   ├─ examples/                 # CSV test data
+│   ├─ tests/                    # Unit tests
+│   ├─ logs/                     # Backend logs
 │   ├─ environment.yml           # Conda environment definition
-│   └─ logs/                     # Backend logs
+│   └─ pytest.ini
 │
 ├── frontend/
 │   ├─ CommodityPredictor.sln    # Solution file (references both projects below)
@@ -86,9 +90,9 @@ CommodityPredictor/
 
 3. **Test API endpoints with cURL:**
    ```
-   curl -F "files=@tests/test_data.csv" http://localhost:8000/upload/
-   curl -X POST "http://localhost:8000/train/?model_name=qrf"
-   curl -X POST "http://localhost:8000/predict/?model_name=qrf&date=2025-09-01"
+   curl -F "files=*.csv" http://127.0.0.1:8000/upload/
+   curl -X POST "http://127.0.0.1:8000/train/qrf"
+   curl -X GET "http://127.0.0.1:8000/predict/qrf/2026-09-01"
    ```
 
 ---

@@ -2,94 +2,100 @@
 FastAPI route for uploading one or more CSV files, storing them with unique
 names, and combining them into a single dataset.
 
-This route is responsible for:
-    - Accepting file uploads from the frontend (multipart/form data);
-    - Storing each file in a persistent directory with a timestamp + UUID 
-    to avoid filename collisions;
-    - Merging all uploaded datasets into a single combined CSV for later 
-    training/prediction;
-    - Optionally deduplicating rows based on a generated unique id.
+POST /upload
+    - multipart/form data with one or more files under the key "files"
+    - optional query ?dedup=true|false (skip exact duplicates within the same request)
 
-Data format assumptions:
-    - The uploaded files are expected to be valid CSVs with the correct 
-    schema for the ML model pipeline;
-    - Row level unique IDs are added in the form: YYYYMMDD_<8hex>.
+Response (on success):
 
-Security and safety:
-    - This route avoids overwriting files by always saving with a unique 
-    filename;
-    - It uses exception handling to return clean JSON errors if processing fails.
+    {
+        "saved_files": ["<saved1.csv>", "<saved2.csv>", ...],
+        "combined": "app/data/combined_data.csv"
+    }
+
+Error mapping (kept consistent with other routes):
+
+    - 400: unsupported model
+    - 404: dataset not found (no latest dataset or explicit data_path missing)
+    - 422: invalid input/content (not CSV format, unreadable/empty CSV, validation errors)
+    - 500: unexpected I/O or prediction failure
 """
+from __future__ import annotations
 
-# FastAPI route utilities:
-# APIRouter: allows this upload endpoint to be modular and separated from other routes;
-# UploadFile and File: FastAPI's built-in way to handle file uploads in requests;
-# HTTPException: used for returning proper HTTP error responses instead of crashing;
-# Query: allows defining query parameters for the endpoint (such as dedup).
-from fastapi import APIRouter, UploadFile, File, HTTPException, Query
+# APIRouter: define endpoints for this module
+# UploadFile: FastAPI's streamed file abstraction for multipart/form data
+# File: declares the request body as file input(s)
+# HTTPException: map Python errors to HTTP status codes/messages
+# Query: declare/validate optional query params (e.g., data_path)
+from fastapi import APIRouter, UploadFile, File, Query, HTTPException
+from pathlib import Path        # safe filesystem paths
+from typing import List         # precise type for the files collection
+import logging                  # logger
 
-# Path: file and directory path manipulation.
-from pathlib import Path
+# Handles saving uploaded CSVs with unique names, deduplication on request, outer join on date
+from app.services.combine_csv import CombineCSV
 
-# CombineService: custom service that handles saving files and merging them.
-# This keeps the route logic clean and modular.
-from app.services.combine_service import CombineService
+router = APIRouter()                    # FastAPI router for this module - the apo includes it under /upload
+logger = logging.getLogger("opus_equi") # uses the project’s central logger
 
-# Creating an APIRouter so this endpoint can be included in the main FastAPI app.
-router = APIRouter()
+# Single service instance to handle the target data directly
+service = CombineCSV(base_directory = Path("app/data"), combined_name = "combined_data.csv")
 
-# APP_DIR points to the backend's "app" folder so CombineService knows where to store files.
-APP_DIR = Path(__file__).resolve().parents[2] / "app"
-
-# Create an instance of CombineService for handling file saving and merging.
-service = CombineService(app_dir=APP_DIR)
-
-@router.post("/")
-async def upload_files(
-    files: list[UploadFile] = File(...),
-    dedup: bool = Query(False, description="Drop duplicates by generated 'id'")
-):
+@router.post("")
+async def upload(files: List[UploadFile] = File(None, description = "Upload one or more CSVs."),
+                 dedup: bool = Query(True, description = "Skip saving duplicates within this request.")):
     """
-    Handle file uploads and merge them into one dataset.
+    Upload CSV files and combine the most recent batch into a consolidated dataset.
 
-    Steps:
-        1) Save each uploaded file with a unique timestamp + UUID filename;
-        2) Merge the uploaded files into a single combined CSV;
-        3) Optionally deduplicate rows based on their generated id field;
-        4) Return a JSON response with:
-            - List of saved file names;
-            - Name of the combined dataset file.
+    Parameters:
 
-    Args:
-        - files (list[UploadFile]):
-        The list of CSV files to upload, coming from the front-end form.
-        - dedup (bool):
-        If True, remove duplicate rows based on generated IDs.
+        files : list[UploadFile]
+            Files sent as multipart/form data. If omitted/empty, returns HTTP 400.
+        dedup : bool
+            If True (default), files with identical content within this request
+            are skipped (content hash deduplication inside the service).
 
     Returns:
-        dict:
-            JSON with:
-                message: status string;
-                saved_files: filenames of saved uploads;
-                combined: filename of merged dataset.
 
-    Raises:
-        HTTPException (500):
-        If saving or merging files fails for any reason.
+        dict
+            {
+            "saved_files": ["<saved1.csv>", "<saved2.csv>", ...],
+            "combined": "app/data/combined_data.csv"
+            }
     """
-    try:
-        # Save each file and collect the saved file paths
-        saved = [service.save_upload(f) for f in files]
-        
-        # Merge the saved files into a single combined CSV
-        combined_path = service.merge_into_combined(saved, dedup=dedup)
+    # Requires a minimum of one file
+    if not files:
+        raise HTTPException(status_code = 400, detail = "No files received.")
 
-        # Return success message with details
-        return {
-            "message": "Files uploaded and combined successfully",
-            "saved_files": [p.name for p in saved],
-            "combined": combined_path.name,
-        }
+    try:
+        # Save uploads into app/data with unique names.
+        # If dedup = True, byte identical files within this request are skipped.
+        saved_paths = service.save_uploads(files, dedup = dedup)
+
+        
+        # Combine the files on this request - outer join on date
+        combined_path = service.combine()
+
+        # Return a small, JSON serialisable summary
+        return {"saved_files": [path.name for path in saved_paths], # just filenames for brevity
+                "combined": str(combined_path)}                     # absolute/relative path string
+    
+    except ValueError as ve:
+        # Semantic validation issues (e.g., a CSV missing the required date column)
+        logger.exception("Validation error during upload/combine.")
+        raise HTTPException(status_code = 422, detail = str(ve))
+    
+    except FileNotFoundError as fnf:
+        # If combine() is called before save_uploads recorded a batch
+        logger.exception("No files recorded for combination.")
+        raise HTTPException(status_code = 404, detail = str(fnf))
+    
+    except RuntimeError as re:
+        # Low level read errors surfaced by CombineCSV (e.g., pandas read failures)
+        logger.exception("Runtime error during CSV reading.")
+        raise HTTPException(status_code = 500, detail = str(re))
+    
     except Exception as e:
-        # Catch any error and return an HTTP 500 with the error message
-        raise HTTPException(status_code=500, detail=f"Failed to process files: {e}")
+        # Any other unexpected error path — log it with stack
+        logger.exception("Unexpected error during upload/combine.")
+        raise HTTPException(status_code = 500, detail = "Internal server error")

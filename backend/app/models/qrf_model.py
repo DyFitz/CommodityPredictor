@@ -1,299 +1,327 @@
 """
-Quantile Random Forest (QRF) implementation for commodity price forecasting.
+Quantile Random Forest forecaster with empirical prediction intervals.
 
-The original QRF implementation was available in scikit-garden but 
-is now depreciated and incompatible with modern scikit-learn versions.
-This implementation adapts scikit-learn's RandomForestRegressor to 
-approximate QRF behavior by:
+This class adapts scikit-learn's RandomForestRegressor (as scikit.garden is depreciated) 
+to approximate (QRF) behaviour by:
+    - tTraining a single random forest on the prepared feature set;
+    - Taking the distribution of each tree's prediction per sample;
+    - Computing empirical quantiles (e.g., 5%, 50%, 95%) from that distribution.
 
-    1) Collecting predictions from all decision trees in the forest;
-    2) Computing empirical quantiles (lower and upper bounds, in addition to the 
-    median) from these distributions;
-    3) Returning point predictions (median) and prediction intervals (upper and lower bounds).
+Key points:
 
-Key Features:
-    - Uses time-based features (day of the year, day of the week, sine/cosine cycles)
-    to capture seasonal patterns;
-    - Adds configurable lag features and rolling averages to incorporate temporal context;
-    - Can forecast both historical dates (already in the dataset) and future dates
-    using a recursive prediction approach;
-    - Handles missing/invalid date values (sanitisation).
+    - Inherits common feature engineering from BaseForecastModel (time/lag/rolling);
+    - Detects predictors from the input DataFrame (all non date, non target columns);
+    - Produces both in-sample (historical) and recursive out-of-sample forecasts;
+    - Returns lower/median/upper intervals based on configured quantiles.
 
-Additions in this Implementation:
-    - errors = "coerce" when parsing dates to avoid crashes with invalid inputs;
-    - Flexible handling of variable numbers of features from CSVs (in case one is
-    missing or unnecessary for a particular forecast);
-    - Quantile computation method _rf_quantiles for prediction intervals.
+Config (expected keys in the config dict).
+
+- Common (handled in BaseForecastModel): lags and rolling_window.
+- QRF-specific:
+        n_estimators, max_depth, min_samples_split, min_samples_leaf,
+        n_jobs, random_state, quantiles (e.g. [0.05, 0.5, 0.95])
 """
 
-from pathlib import Path
-import numpy as np
-import pandas as pd
-from sklearn.ensemble import RandomForestRegressor
-from datetime import timedelta
 
-# Column names that are expected in the CSV
-DATE_COL = "date"
-TARGET_COL = "spot_price"
+from pathlib import Path            # artifact save/load paths
+from datetime import timedelta      # day by day recursion for future dates
+import numpy as np                  # vectorised math and quantiles
+import pandas as pd                 # tabular data frame
+import joblib                       # model persistence
 
-# Paths for data storage
-APP_DIR   = Path(__file__).resolve().parents[1]
-DATA_DIR  = APP_DIR / "data"
-MODEL_DIR = Path(__file__).resolve().parent
-MODEL_DIR.mkdir(parents=True, exist_ok=True)
+from sklearn.ensemble import RandomForestRegressor  # base forest model
 
-def _time_features(dts: pd.Series) -> pd.DataFrame:
+# Imports the shared base class and column name constants used everywhere
+from .base_forecast_model import BaseForecastModel, DATE_COLUMN, TARGET_COLUMN
+
+
+class QRFModel(BaseForecastModel):
     """
-    Generate cyclical and ordinal time features from a datetime series.
+    Quantile Random Forest forecaster.
 
-    Args:
-        dts (pd.Series): series of datetime values.
-
-    Returns:
-        pd.DataFrame: DataFrame containing ordinal, sine, and cosine date features.
+    The constructor validates the QRF specific keys in config, stores the
+    quantiles, and prepares a RandomForestRegressor instance with those
+    hyperparameters. Feature engineering and input validation are delegated
+    to BaseForecastModel.
     """
-    d = pd.DataFrame(index=dts.index)
-    d["date_ordinal"] = dts.map(lambda x: x.toordinal())    # date_ordinal converts dates to a continuous number (days since year 1)
-    d["day_of_year"]  = dts.dt.dayofyear
-    d["dow"]          = dts.dt.dayofweek
+    def __init__(self, config: dict):
+        """
+        Parameters:
 
-    # Sine and cosine transforms are used for cyclical features (e.g., day of year wraps around after Dec 31).
-    # Without this the model might see Dec 31 and Jan 1 as far apart instead of next to each other.
-    d["doy_sin"]      = np.sin(2*np.pi*d["day_of_year"]/365.25)
-    d["doy_cos"]      = np.cos(2*np.pi*d["day_of_year"]/365.25)
-    d["dow_sin"]      = np.sin(2*np.pi*d["dow"]/7)
-    d["dow_cos"]      = np.cos(2*np.pi*d["dow"]/7)
+        config : dict
+            Configuration dict (loaded by ModelManager from models.json).
+            Must include all keys in required_keys below.
+        """
+        # Initialise the base class first (validates lags/rolling_window presence)
+        super().__init__(config)
 
-    return d[["date_ordinal","doy_sin","doy_cos","dow_sin","dow_cos"]]
+        # Ensure all QRF specific keys exist in the configuration
+        required_keys = ["n_estimators", "max_depth", "min_samples_split",
+                         "min_samples_leaf", "n_jobs", "random_state", "quantiles"]
+        
+        missing = [key for key in required_keys if key not in config]
+        if missing:
+            raise ValueError(f"Missing required QRF config keys: {missing}")
 
-def _latest_csv(directory: Path) -> Path | None:
-    """
-    Retrieves the most recently modified CSV file in a given directory.
-    This is necessary to ensure the combined dataset is used instead of
-    individual datsets which are also stored in the same directory.
+        # Keep the original configuration dictionary accessible for later use
+        self.config = config
 
-    Args:
-        directory (Path): directory to search.
+        # Build a RandomForestRegressor with the provided hyperparameters
+        # (Recreated again in fit() to ensure numeric types are enforced)
+        self.model = RandomForestRegressor(n_estimators = config["n_estimators"],
+                                           max_depth = config["max_depth"],
+                                           min_samples_split = config["min_samples_split"],
+                                           min_samples_leaf = config["min_samples_leaf"],
+                                           n_jobs = config["n_jobs"],
+                                           random_state = config["random_state"])
+        
+        # Quantiles to return (e.g., [0.05, 0.5, 0.95])
+        self.quantiles = config["quantiles"]
 
-    Returns:
-        Path | None: Path to the latest CSV or 'None' if none are found.
-    """
-    files = sorted(directory.glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return files[0] if files else None
+    def fit(self, df: pd.DataFrame, trained_on: str):
+        """
+        Fit the model on prepared features/target.
 
-def _add_target_lags(df: pd.DataFrame, lags=(1,2,3), roll=7) -> pd.DataFrame:
-    """
-    Add lag features and an optional rolling mean to the target column.
+        Steps:
 
-    Args:
-        - df (pd.DataFrame): DataFrame containing the target column;
-        - lags (tuple): sequence of lag periods to add;
-        - roll (int): rolling window size for mean calculation. Set 'None' to skip.
+            1) Call BaseForecastModel._prepare_training_data(df) -> (df_full, X, y, feature_columns)
+            2) Cache feature_columns for later alignment in predict()
+            3) Remember last training date (string) for metadata
+            4) Recreate the RandomForestRegressor, casting numerics to int when needed
+            5) Fit on (X, y)
 
-    Returns:
-        - pd.DataFrame: DataFrame with lag and optional rolling features added.
-    """
-    for l in lags:
-        df[f"lag_{l}"] = df[TARGET_COL].shift(l)
-    if roll:
-        df[f"roll_{roll}"] = df[TARGET_COL].rolling(roll).mean()
-    return df
+        Parameters:
 
-def _rf_quantiles(rf, X_nd: np.ndarray, q_low=0.05, q_high=0.95):
-    """
-    Instead of only predicting the average value, all predictions are
-    gathered from each decision tree in the forest. The following is then computed:
-        - median (central estimate);
-        - lower quantile (e.g., 5% chance value is lower);
-        - upper quantile (e.g., 95% chance value is lower).
+            df : pd.DataFrame
+                Raw dataset containing DATE_COLUMN, TARGET_COLUMN, and any exogenous features.
+            trained_on : str
+                Optional metadata string (e.g., "combined_csv"), not used in training logic.
+        """
+        # Step 1: build full frame and design matrices via the base helper
+        df_full, X, y, feature_columns = self._prepare_training_data(df)
 
-    This mimics Quantile Regression Forest behaviour without scikit-garden (depreciated).
+        # Step 2: remember the exact feature column order used for training
+        self.feature_columns = feature_columns
 
-    Args:
-        - rf (RandomForestRegressor): fitted RandomForest model;
-        - X_nd (np.ndarray): feature matrix;
-        - q_low (float): lower quantile (default 5%);
-        - q_high (float): upper quantile (default 95%).
+        # Step 3: record the last observed date as metadata (ISO string)
+        self.trained_on = trained_on
+        self.last_trained_date = df[DATE_COLUMN].max().strftime("%Y-%m-%d")
 
-    Returns:
-        - tuple: (mean_pred, lower_bound, upper_bound) arrays.
-    """
-    all_tree_preds = np.stack([t.predict(X_nd) for t in rf.estimators_], axis=0)
-    mean_pred = all_tree_preds.mean(axis=0)
-    lower = np.quantile(all_tree_preds, q_low, axis=0)
-    upper = np.quantile(all_tree_preds, q_high, axis=0)
-    return mean_pred, lower, upper
+        # Step 4: instantiate a fresh forest with explicit int casts for robustness
+        self.model = RandomForestRegressor(n_estimators = int(self.config["n_estimators"]),
+                                           max_depth = self.config["max_depth"],
+                                           min_samples_split = int(self.config["min_samples_split"]),
+                                           min_samples_leaf = int(self.config["min_samples_leaf"]),
+                                           n_jobs = int(self.config["n_jobs"]),
+                                           random_state = int(self.config["random_state"]))
+        
+        # Step 5: fit the model
+        self.model.fit(X, y)
 
-def train(csv_path: str | Path | None = None,
-          lags: tuple[int, ...] = (1,2,3),
-          roll: int = 7) -> dict:
-    """
-    Train a QRF model on the provided CSV data.
+    def _rf_quantiles(self, X_matrix: np.ndarray) -> dict:
+        """
+        Compute empirical quantiles across all trees for each row in X_matrix.
 
-    Args:
-        - csv_path (str | Path | None): path to training CSV. If 'None', use latest in data directory;
-        - lags (tuple): lag periods to include;
-        - roll (int): rolling average window size.
+        Parameters:
 
-    Returns:
-        - dict: bundle containing the trained model and metadata.
-    """
-    csv_file = Path(csv_path) if csv_path else _latest_csv(DATA_DIR)
-    if not csv_file:
-        raise FileNotFoundError(f"No CSVs found in {DATA_DIR}. Upload a file first.")
+            X_matrix : np.ndarray
+                Feature matrix of shape (n_rows, n_features).
 
-    df = pd.read_csv(csv_file)
-    if DATE_COL not in df.columns or TARGET_COL not in df.columns:
-        raise ValueError(f"CSV must contain '{DATE_COL}' and '{TARGET_COL}' columns.")
+        Returns:
 
-    # Sanitise date column and drop rows with invalid and/or missing values
-    # errors = "coerce" turns invalid dates into NaT (missing value(s)) instead of crashing.
-    df[DATE_COL] = pd.to_datetime(df[DATE_COL], errors="coerce")
-    df = df.dropna(subset=[DATE_COL, TARGET_COL])
-    df = df.sort_values(DATE_COL).reset_index(drop=True)
+            dict[float, np.ndarray]
+                Mapping from quantile (e.g., 0.05) to an array of predictions
+                of shape (n_rows,). For each row, we aggregate predictions over
+                all trees and take the quantile along axis = 0.
+        """
+        # Get per tree predictions -> shape (n_trees, n_rows)
+        all_tree_predictions = np.stack([tree.predict(X_matrix) for tree in self.model.estimators_], axis = 0)
 
-    # Generate features - lags capture short-term memory.
-    # Rolling mean smooths short-term fluctuations to help the model detect trends.
-    feats_time = _time_features(df[DATE_COL])
-    df_full = pd.concat([df[[DATE_COL, TARGET_COL]], feats_time], axis=1)
-    df_full = _add_target_lags(df_full, lags=lags, roll=roll).dropna().reset_index(drop=True)
+        # For each requested quantile, compute np.quantile across the tree axis
+        return {quantiles: np.quantile(all_tree_predictions, quantiles, axis = 0) for quantiles in self.config["quantiles"]}
 
-    # feature_cols is the exact order of input features the model expects during prediction.
-    # This is saved so predictions later use the same structure as training.
-    feature_cols = list(feats_time.columns) + [f"lag_{l}" for l in lags]
-    if roll:
-        feature_cols += [f"roll_{roll}"]
+    def _feature_row_for_date(self, when: pd.Timestamp, last_known_row: pd.Series,
+                              buffer: list[float], recent: list[float] | None) -> pd.DataFrame:
+        """
+        Construct a single row feature DataFrame matching self.feature_columns.
 
-    X = df_full[feature_cols].to_numpy()
-    y = df_full[TARGET_COL].to_numpy()
+        Used for recursive (future) forecasting when no true observation exists for "when".
 
-    # Fit RandomForestRegressor
-    rf = RandomForestRegressor(
-        n_estimators=600,
-        min_samples_leaf=2,
-        random_state=42,
-        n_jobs=-1
-    )
-    rf.fit(X, y)
+        Strategy:
 
-    # Model bundle returned
-    bundle = {
-        "model_type": "qrf_sklearn",
-        "model": rf,
-        "meta": {
-            "feature_cols": feature_cols,
-            "lags": list(lags),
-            "roll": roll,
-            "last_train_date": df[DATE_COL].max().strftime("%Y-%m-%d"),
-            "trained_on": csv_file.name,
-        }
-    }
-    return bundle
+            - Time features: computed freshly for "when"
+            - Lag features:  derived from the rolling buffer of recent TARGET_COLUMN values
+            - Rolling mean:  computed from "recent" if rolling_window is enabled
+            - Exogenous features: copied from last_known_row as best effort
 
-def predict(bundle: dict, date: str, data_path: str | Path | None = None) -> dict:
-    """
-    Predict spot price for a given date using the trained QRF model.
-    The same CSV structure that was used in training, but if no path is provided, 
-    the latest dataset in the data folder is used as a default.
+        Parameters:
 
-    Args:
-        - bundle (dict): model bundle from 'train';
-        - date (str): target date in "YYYY-MM-DD" format;
-        - data_path (str | Path | None): optional path to CSV for prediction.
+            when : pd.Timestamp
+                Target timestamp for which to build features.
+            last_known_row : pd.Series
+                The last row of features seen at training horizon (used for persistence).
+            buffer : list[float]
+                Tail values of the target series sufficient to compute all required lags.
+            recent : list[float] | None
+                Tail values for rolling mean calculation - None if rolling is disabled.
 
-    Returns:
-        - dict: prediction dictionary with lower, median, upper bounds.
+        Returns:
 
-    Note:
-        If the requested date is in the past or the present (and present in the CSV),
-        then the function will return a prediction based on historical data. If the 
-        requested date is in the future (not in the CSV), the function will roll 
-        forward by each day using each prediction as the input for the next day's prediction.
-    """
+            pd.DataFrame
+                Single-row DataFrame with columns exactly self.feature_columns.
+        """
+        # Start with the time/cyclical features for the target timestamp
+        time_features = self._create_time_features(pd.Series([when]))
+        row = time_features.copy()  # independent frame we will expand
 
-    # Check the model type matches what is expected
-    if bundle.get("model_type") != "qrf_sklearn":
-        raise ValueError(f"Unsupported model_type: {bundle.get('model_type')}")
+        # Fill lag_ features from the buffer (buffer[-lag] is most recent)
+        for lag in self.lags:
+            row[f"lag_{lag}"] = buffer[-lag]
 
-    # Retrieve the trained RandomForestRegressor and metadata
-    rf = bundle["model"]
-    meta = bundle["meta"]
-    feature_cols = meta["feature_cols"]
-    lags = meta["lags"]
-    roll = meta["roll"]
+        # Rolling mean on the target if configured
+        if self.rolling_window:
+            row[f"roll_{self.rolling_window}"] = float(np.mean(recent)) if recent else np.nan
 
-    # Find which dataset to use - if it's not provided, grab the latest from the data folder
-    csv_file = Path(data_path) if data_path else _latest_csv(DATA_DIR)
-    if not csv_file or not csv_file.exists():
-        raise FileNotFoundError(f"No CSV provided/found. Looked in: {DATA_DIR}")
+        ## Persist exogenous features (anything not in time/lag/roll) from last_known_row
+        for column in self.feature_columns:
+            if column in row.columns:
+                continue  # already set (time/lag/roll)
+            # Copy if present - if missing or NaN, backfill with 0.0 (neutral default)
+            value = last_known_row.get(column, 0.0)
+            row[column] = float(value) if pd.notna(value) else 0.0
 
-    df = pd.read_csv(csv_file)
+        # Ensure column order matches training exactly
+        row = row[self.feature_columns]
+        return row
 
-    # Sanitise date column and drop bad rows
-    df[DATE_COL] = pd.to_datetime(df[DATE_COL], errors="coerce")
-    df = df.dropna(subset=[DATE_COL, TARGET_COL])
-    df = df.sort_values(DATE_COL).reset_index(drop=True)
+    def predict(self, df: pd.DataFrame, target_date: str) -> dict:
+        """
+        Predict lower/median/upper values for a requested target_date.
 
-    feats = _time_features(df[DATE_COL])
-    dfh = pd.concat([df[[DATE_COL, TARGET_COL]], feats], axis=1)
+        Logic:
 
-    # Add lag features: previous day prices, two days ago, three days ago, etc.
-    for l in lags:
-        dfh[f"lag_{l}"] = dfh[TARGET_COL].shift(l)
+            - Rebuild features the same way during training.
+            - If target_date is within the historical range (<= last_known),
+            pick the exact row or closest previous row (in-sample prediction).
+            - If target_date is in the future, forecast recursively day to day:
+            use the model's median as the next day's target to advance lags/rolling.
 
-    # Add rolling mean feature if specified (captures short-term trends)
-    if roll:
-        dfh[f"roll_{roll}"] = dfh[TARGET_COL].rolling(roll).mean()
-    dfh = dfh.dropna().reset_index(drop=True)   # Drop rows with missing values (due to lag/rolling creation)
+        Parameters:
 
-    last_known = dfh[DATE_COL].max()
-    target_dt = pd.to_datetime(date)
+            df : pd.DataFrame
+                Raw dataset containing DATE_COLUMN, TARGET_COLUMN, and exogenous features.
+            target_date : str
+                ISO date string (YYYY-MM-DD).
 
-    # First case: if the requested date is already in the dataset, just predict from that row
-    if target_dt <= last_known:
-        row = dfh.loc[dfh[DATE_COL] == target_dt]
-        X_nd = row[feature_cols].to_numpy()
-        mean, low, up = _rf_quantiles(rf, X_nd)
-        return {
-            "model": "qrf",
-            "date": target_dt.strftime("%Y-%m-%d"),
-            "lower": round(float(low[0]), 2),
-            "median": round(float(mean[0]), 2),
-            "upper": round(float(up[0]), 2),
-            "trained_on": meta.get("trained_on")
-        }
+        Returns:
 
-    # Second case: forecast future dates recursively
-    buffer = dfh[TARGET_COL].tolist()[-max(lags):]  # Keep track of the most recent actual or predicted prices for lags
-    recent = dfh[TARGET_COL].tolist()[-roll:] if roll else None # Keep track of recent prices for rolling mean calculation
+            dict
+                {'model': 'QRF', 'date': 'YYYY-MM-DD', 'lower': float, 'median': float, 'upper': float}
+                The last day's forecast if iterating forward - otherwise the in-sample result.
+        """
+        # Recompute full features to mirror training preparation exactly
+        df_full, _, _, feature_columns = self._prepare_training_data(df)
+        self.feature_columns = feature_columns
+        dfh = df_full.copy()
 
-    cur = last_known + timedelta(days=1)
-    final = None
-    while cur <= target_dt:
-        tf = _time_features(pd.Series([cur]))
-        row = tf.copy()
-        for l in lags:
-            row[f"lag_{l}"] = buffer[-l]
-        if roll:
-            row[f"roll_{roll}"] = np.mean(recent)
+        last_known = pd.to_datetime(dfh[DATE_COLUMN].max())
+        target_dt = pd.to_datetime(target_date)
 
-        X_nd = row[feature_cols].to_numpy()
-        mean, low, up = _rf_quantiles(rf, X_nd)  # Get quantile predictions
-        median_val = float(mean[0]) # Central estimate
+        # In-sample (use closest available row <= target_dt)
+        if target_dt <= last_known:
+            # Prefer the exact row - if missing, take the closest previous row
+            row = dfh.loc[dfh[DATE_COLUMN] == target_dt]
+            if row.empty:
+                row = dfh.loc[dfh[DATE_COLUMN] <= target_dt].tail(1)
+            if row.empty:
+                # No data on/before the requested date
+                raise ValueError(f"No data available on or before {target_dt.date()} for prediction.")
 
-        buffer = (buffer + [median_val])[-max(lags):]
-        if roll:
-            recent = (recent + [median_val])[-roll:]
+            # Extract the feature vector(s) for this row
+            X_matrix = row[self.feature_columns].to_numpy()
+            if X_matrix.shape[0] == 0:
+                raise ValueError("Prepared feature row is empty after alignment; cannot predict.")
 
-        # Store this prediction (overwrite each loop until the last date)
-        final = {
-            "model": "qrf",
-            "date": cur.strftime("%Y-%m-%d"),
-            "lower": round(float(low[0]), 2),
-            "median": round(median_val, 2),
-            "upper": round(float(up[0]), 2),
-            "trained_on": meta.get("trained_on")
-        }
-        cur += timedelta(days=1)
+            # Compute quantiles from per tree distributions
+            prediction = self._rf_quantiles(X_matrix)
+            return {"model": "QRF",
+                    "date": target_dt.strftime("%Y-%m-%d"),
+                    "lower": float(prediction.get(0.05, [np.nan])[0]),
+                    "median": float(prediction.get(0.5, [np.nan])[0]),
+                    "upper": float(prediction.get(0.95, [np.nan])[0]),
+            }
 
-    return final    # Return only the prediction for the final requested date
+        # Future dates - recursive forecasting day to day
+        # Build an initial buffer of recent target values to populate lag features
+        series = dfh[TARGET_COLUMN].tolist()
+        max_lag = max(self.lags) if self.lags else 1
+        # If the history is shorter than max_lag, pad by repeating the last value
+        buffer = series[-max_lag:] if len(series) >= max_lag else [series[-1]] * max_lag
+
+        # Prepare "recent" window for rolling mean (if enabled)
+        recent = None
+        if self.rolling_window:
+            window = int(self.rolling_window)
+            recent = series[-window:] if len(series) >= window else series[-len(series):]
+
+        # Remember the last known feature row so we can persist exogenous features
+        last_known_row = dfh[self.feature_columns].iloc[-1]
+
+        # Iterate forward one calendar day at a time until reaching target_dt
+        current = last_known + timedelta(days = 1)
+        final = None    # will hold the last day's forecast dict
+        while current <= target_dt:
+            # Build a single row feature frame for this day
+            row = self._feature_row_for_date(current, last_known_row, buffer, recent)
+
+            # Predict quantiles for the single row
+            X_matrix = row.to_numpy()
+            prediction = self._rf_quantiles(X_matrix)
+
+            # Use the predicted median as the next "observed" target to advance buffers
+            median_value = float(prediction.get(0.5, [np.nan])[0])
+
+            # Update lag buffer with the new value - keep only the last max_lag
+            buffer = (buffer + [median_value])[-max_lag:]
+
+            # Update rolling window if enabled - keep last rolling_window values
+            if self.rolling_window:
+                recent = (recent + [median_value])[-int(self.rolling_window):] if recent else [median_value]
+
+            # Record this day's forecast - overwritten until reaching target_dt
+            final = {"model": "QRF",
+                     "date": current.strftime("%Y-%m-%d"),
+                     "lower": float(prediction.get(0.05, [np.nan])[0]),
+                     "median": median_value,
+                     "upper": float(prediction.get(0.95, [np.nan])[0]),
+            }
+
+            # Advance one day
+            current += timedelta(days = 1)
+
+        # Return the last forecast produced (i.e., for target_dt)
+        return final
+
+    def save(self, path: Path):
+        """
+        Save the trained model locally using joblib.
+
+        Parameters:
+
+            path : Path
+                Destination filename (e.g., app/models/qrf.joblib).
+        """
+        joblib.dump(self, path)
+
+    def load(self, path: Path):
+        """
+        Load a previously saved model and copy its state into "self".
+
+        Parameters:
+
+            path : Path
+                Source filename that contains a joblib's QRFModel object.
+        """
+        loaded_model = joblib.load(path)
+        # Adopt the loaded model's attributes (model, config, feature_columns, etc.)
+        self.__dict__.update(loaded_model.__dict__)

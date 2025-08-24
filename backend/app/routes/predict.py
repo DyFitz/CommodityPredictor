@@ -1,97 +1,128 @@
 """
 Predict route for the Opus Equi backend.
 
-This module exposes a single POST endpoint (mounted by the app at the '/predict'
-prefix) that returns a probabilistic forecast for a requested date using the
-currently selected ML model.
+GET /predict/{model_name}/{prediction_date}
 
-Key features:
-    - Model selection is explicit via the 'model_name' query parameter (e.g., 'qrf).
-    This allows the front-end to choose among multiple registered models without
-    changing code;
-    - Input 'date' must be ISO format 'YYYY-MM-DD'. It's validated before being called
-    into the model layer to fail fast with a 422 error if the format is wrong;
-    - Optional 'data_path' points prediction to a specific CSV in 'app/data/'
-    (otherwise the model will use the latest dataset). This keeps the route stateless
-    and easy to test;
-    - Errors are translated to HTTP responses:
-        - 404 if the model name is unknown or required files are missing;
-        - 422 for invalid input (e.g., bad date format);
-        - 500 for unexpected exceptions.
+    - Returns a probabilistic forecast for the requested date using the selected model.
+    - If data_path is omitted, the latest dataset is selected automatically:
+    (prefers app/data/combined_data.csv, otherwise newest CSV in app/data/).
 
-Implementation notes:
-    - The route delegates all ML details to the 'ModelManager' ('app.services.model_manager'),
-    which keeps the API layer thin and focused on validation and error translation.
-    - This design is modular and OOP friendly: new models register with the manager and
-    become available via 'model_name' automatically, with the same train/predict API.
+Error mapping (kept consistent with other routes):
+
+    - 400: unsupported model
+    - 404: dataset not found (no latest dataset or explicit data_path missing)
+    - 422: invalid input/content (not CSV format, unreadable/empty CSV, validation errors)
+    - 500: unexpected I/O or prediction failure
 """
+from __future__ import annotations
 
-# FastAPI route utilities:
-# - APIRouter: defines this route in a modular file and mounts it in the app;
-# - HTTPException: standardised way to return HTTP error responses (e.g., 404, 422, 500);
-# - Query: declares and documents query parameters (validation + OpenAPI docs).
+import logging                      # logger
+from datetime import date as Date   # FastAPI parses path parameter into a date - alias Date for clarity
+from pathlib import Path            # safe filesystem paths
+import pandas as pd                 # load CSVs into DataFrames for the model manager
+
+# APIRouter: define endpoints for this module
+# HTTPException: map Python errors to HTTP status codes/messages
+# Query: declare/validate optional query params (e.g., data_path)
 from fastapi import APIRouter, HTTPException, Query
-from datetime import date as dt_date    # Validate the input date format using Python's stdlib
-from app.services.model_manager import manager  # ModelManager orchestrates available models and their train/predict interfaces
 
-# The router here is mounted by the application with a prefix in app.app
-# e.g., app.include_router(router, prefix="/predict", tags=["Predict"])
-router = APIRouter()
+# EmptyDataError: raised when CSV file is completely empty
+# ParserError: raised when CSV is malformed (uneven columns, bad delimiter, etc.)
+from pandas.errors import EmptyDataError, ParserError
 
-@router.post("/")
-def predict(
-    model_name: str = Query(..., description="e.g., qrf"),
-    date: str = Query(..., description="YYYY-MM-DD"),
-    data_path: str | None = Query(None, description="optional CSV path under app/data"),
-):
+# manager is the process local ModelManager singleton that coordinates config,
+# artifact loading, and delegates to the concrete model implementations.
+from app.services.model_manager import manager
+
+# DataLoader prefers app/data/combined_data.csv - otherwise it choses the newest *.csv file.
+from app.utils.data_loader import DataLoader
+
+router = APIRouter()                    # FastAPI router for this module - the apo includes it under /predict
+logger = logging.getLogger("opus_equi") # uses the project’s central logger
+
+
+@router.get("/{model_name}/{prediction_date}")
+async def predict(model_name: str, prediction_date: Date,
+                  data_path: str | None = Query(None, description = "Optional path to dataset CSV")):
     """
-    Return a probabilistic price prediction for the requested date.
+    Produce a probabilistic forecast (lower/median/upper) for prediction_date.
 
-    This endpoint validates inputs, then delegates to the ModelManager, which calls the
-    specific model's 'predict' implementation (e.g., the QRF model). The returned JSON
-    typically includes lower/median/upper bounds along with the model name and dataset.
+    Parameters:
 
-    Args:
-        - model_name: the registered model identifier (e.g., "qrf");
-        - date: the date to predict, as "YYYY-MM-DD";
-        - data_path: optional CSV path relative to app/data/ to use for features.
+        model_name : str
+            Short key for the model implementation ("qrf", "xgb"). The manager
+            exposes MODEL_REGISTRY - membership validated below.
+        prediction_date : datetime.date
+            Target forecast date. FastAPI converts a path string like "2025-09-01"
+            into a date object or returns 422 on invalid input.
+        data_path : str | None
+            Optional filesystem path to a specific CSV to use instead of autodetecting
+            the latest dataset. Must point to a .csv file if provided.
 
     Returns:
-        dict: a JSON-serialisable dictionary produced by the active model, usually:
-              {
-                "model": "qrf",
-                "date": "YYYY-MM-DD",
-                "lower": float,
-                "median": float,
-                "upper": float,
-                "trained_on": "<dataset_filename>"
-              }
 
-    Raises:
-        HTTPException with status codes:
-            - 404 if the model isn't registered or a required file is missing;
-            - 422 if the input date is not a valid ISO date;
-            - 500 for any unexpected error from the underlying model layer.
+        dict
+            JSON serialisable forecast result as produced by manager.predict(),
+            typically including quantiles for the requested date.
     """
-    # Ensure the requested model exists. This keeps the API surface stable even as
-    # models are added/removed behind the scenes.
-    if not manager.has_model(model_name):
-        raise HTTPException(status_code=404, detail=f"No predictor registered for '{model_name}'")
+    model_name = model_name.lower() # normalise for registry lookup
+    if model_name not in manager.MODEL_REGISTRY:
+        # Keep routes thin - only HTTP semantics here as domain checks live in services/models
+        raise HTTPException(status_code = 400, detail = f"Unsupported model: {model_name}")
+
+    # Load dataset (explicit path or latest)
+    if data_path:
+        # Explicit - caller provides a direct path to a CSV
+        path = Path(data_path) # Path is safer than raw strings for filesystem operations
+
+        # File must exist
+        if not path.exists():
+            raise HTTPException(status_code = 404, detail = f"Dataset not found: {path}")
         
-    # Validate the date early so it fails fast with a helpful 422 instead of a deeper stack trace error
+        # Only .csv allowed
+        if path.suffix.lower() != ".csv":
+            raise HTTPException(status_code = 422, detail = f"Expected a .csv file: {path.name}")
+
+        # Try to read the CSV - map common pandas issues to friendly HTTP errors
+        try:
+            df = pd.read_csv(path)
+        except EmptyDataError:
+            # An empty file raises EmptyDataError - align the message with df.empty case below
+            raise HTTPException(status_code = 422, detail = "Dataset is empty (no rows).")
+        except (ParserError, UnicodeDecodeError) as e:
+            # ParserError: malformed CSV. UnicodeDecodeError: nontext/binary or wrong encoding
+            logger.exception("Invalid/unsupported CSV content for explicit data_path.")
+            raise HTTPException(status_code = 422, detail = f"Invalid CSV content: {e}")
+        except Exception:
+            # Any unexpected read error — log stack for diagnostics
+            logger.exception("Unexpected error reading explicit data_path.")
+            raise HTTPException(status_code = 500, detail = "Failed to read dataset")
+        
+    else:
+        # Implicit - automatically select latest dataset via DataLoader
+        df = DataLoader().load_latest_data()    # prefers combined_data.csv - else newest *.csv file
+        if df is None:
+            # Nothing to work with (no CSVs found at all)
+            raise HTTPException(status_code = 404, detail = "No dataset found for prediction")
+
+    # A CSV can exist but contain zero rows (or filter to empty)
+    if df.empty:
+        raise HTTPException(status_code = 422, detail = "Dataset is empty (no rows).")
+
+    # Run prediction via ModelManager
     try:
-        _ = dt_date.fromisoformat(date) # raises ValueError if not ISO YYYY-MM-DD
-    except Exception:
-        raise HTTPException(status_code=422, detail="Invalid date format. Use YYYY-MM-DD.")
+        # Convert date object back to ISO for the manager as models expect strings
+        return manager.predict(model_name, df, prediction_date.isoformat())
     
-    # Delegate the actual prediction to the model manager. Translate common
-    # exceptions into appropriate HTTP responses for a cleaner API contract.
-    try:
-        result = manager.predict(model_name, date=date, data_path=data_path)
-        return result
-    except FileNotFoundError as e:
-        # Common when the dataset or model file is missing or path is wrong.
-        raise HTTPException(status_code=404, detail=str(e))
-    except Exception as e:
-        # Catch all to avoid leaking internal traces to clients while still signaling failure.
-        raise HTTPException(status_code=500, detail=str(e))
+    except FileNotFoundError:
+        # The model artifact is missing (e.g., predict called before train or the file is removed)
+        raise HTTPException(status_code = 404, detail = f"No trained {model_name} model found")
+    
+    except ValueError as ve:
+        # Domain validation from manager/models
+        raise HTTPException(status_code = 422, detail = str(ve))
+    
+    except Exception:
+        # Any other unexpected error path — log it with stack
+        logger.exception("Unexpected error during prediction.")
+        raise HTTPException(status_code = 500, detail = "Internal server error")

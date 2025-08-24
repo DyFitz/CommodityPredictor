@@ -1,70 +1,120 @@
 """
 Train route for the Opus Equi backend.
 
-This module exposes a POST endpoint (mounted under '/train' by the app) that
-triggers model training for a given registered model name (e.g., `qrf`).
-It optionally accepts a specific CSV path to use; otherwise, the model layer
-will select the latest dataset available under app/data/.
+POST /train/{model_name}
 
-Design goals:
-    - Keep the API layer thin: validate inputs, translate errors, and delegate
-    training to the service layer (ModelManager).
-    - Make model selection explicit and modular: new models register once and
-    are accessible via model_name without changing this route.
-    - Return a concise JSON payload suitable for front-end consumption.
+    - Trains the requested model on a CSV dataset.
+    - If data_path is omitted, the loader picks the latest dataset
+    (prefers app/data/combined_data.csv, otherwise newest CSV in app/data/).
+
+Error mapping (kept consistent with other routes):
+
+    - 400: unsupported model
+    - 404: dataset not found (no latest dataset; or explicit data_path missing)
+    - 422: invalid input/content (non-CSV, unreadable/empty CSV, config validation)
+    - 500: unexpected I/O or training failure
 """
+from __future__ import annotations
 
-# FastAPI route utilities:
-# - APIRouter: defines this route in a modular file and mounts it in the app;
-# - HTTPException: standardised way to return HTTP error responses (e.g., 404, 422, 500);
-# - Query: declares and documents query parameters (validation + OpenAPI docs).
+import logging              # logger
+from pathlib import Path    # safe filesystem paths
+import pandas as pd         # load CSVs into DataFrames for the model manager
+
+# APIRouter: define endpoints for this module
+# HTTPException: map Python errors to HTTP status codes/messages
+# Query: declare/validate optional query params (e.g., data_path)
 from fastapi import APIRouter, HTTPException, Query
 
-# The ModelManager encapsulates available models (train/predict), keeps the API OOP friendly,
-# and centralises registration of algorithms by name (e.g., "qrf").
+# EmptyDataError: raised when CSV file is completely empty
+# ParserError: raised when CSV is malformed (uneven columns, bad delimiter, etc.)
+from pandas.errors import EmptyDataError, ParserError
+
+# manager is the process local ModelManager singleton that coordinates config,
+# artifact loading, and delegates to the concrete model implementations.
 from app.services.model_manager import manager
 
-# Create a router instance; the application mounts it with a prefix and tags in app.app
-router = APIRouter()
+# DataLoader prefers app/data/combined_data.csv - otherwise it choses the newest *.csv file.
+from app.utils.data_loader import DataLoader
 
-@router.post("/")
-def train(
-    model_name: str = Query(..., description="e.g., qrf"),
-    data_path: str | None = Query(None, description="optional CSV path under app/data"),
-):
+router = APIRouter()                    # FastAPI router for this module - the apo includes it under /train
+logger = logging.getLogger("opus_equi") # uses the project’s central logger
+
+
+@router.post("/{model_name}")
+async def train(model_name: str, data_path: str | None = Query(None, description = "Optional path to dataset CSV")):
     """
-    Trigger training for a registered model and return where the model artifact was saved.
+    Train a model using a CSV dataset and save its artifact.
 
-    Args:
-        - model_name: the registered model identifier (e.g., "qrf");
-        - data_path: optional CSV path relative to app/data/ to use for training.
-        If None, the model layer will pick the most recent CSV.
+    Parameters:
+
+        model_name : str
+            Short key for the model implementation ("qrf", "xgb"). It's normalised
+            to lowercase and membership is confirmed with the manager's registry.
+        data_path : str | None
+            Optional filesystem path to a specific CSV. If omitted, the route will
+            automatically select the latest dataset via DataLoader.
 
     Returns:
-        - dict: JSON payload with a training status message, the model name,
-        and the filesystem path of the saved model artifact, e.g.:
-        {
-          "message": "trained",
-          "model": "qrf",
-          "path": "C:/.../app/models/qrf.joblib"
-        }
 
-    Raises:
-        HTTPException:
-            - 404 if no trainer is registered for the given model name;
-            - 500 for any unexpected error raised by the training pipeline
-            (e.g., missing/invalid data, I/O issues).
+        dict
+            JSON serialisable training summary as produced by manager.train():
+            (e.g., {'status': 'success', 'model': 'qrf', 'saved_to': 'app/models/qrf.joblib'}).
     """
-    # Fail fast if the model name isn't registered; keeps the contract explicit for clients
-    if not manager.has_model(model_name):
-        raise HTTPException(status_code=404, detail=f"No trainer registered for '{model_name}'")
-    try:
-        # Delegate to the service layer (OOP boundary): this returns the saved path
-        out_path = manager.train(model_name, csv_path=data_path)
+    model_name = model_name.lower() # normalise for registry lookup
+    if model_name not in manager.MODEL_REGISTRY:
+        # Keep the route thin - only HTTP semantics here as domain checks live in services/models
+        raise HTTPException(status_code = 400, detail = f"Unsupported model: {model_name}")
 
-        # Keep the response minimal and front-end friendly
-        return {"message": "trained", "model": model_name, "path": str(out_path)}
-    
-    except Exception as e:
-        # Translate unexpected errors into a generic 500 to avoid leaking internal data.
-        raise HTTPException(status_code=500, detail=str(e))
+    # Load dataset (explicit path or latest)
+    if data_path:
+        # Explicit - caller provides a direct path to a CSV
+        path = Path(data_path)
+
+        # File must exist
+        if not path.exists():
+            raise HTTPException(status_code = 404, detail = f"Dataset not found: {path}")
+        
+        # Only .csv allowed (extension check)
+        if path.suffix.lower() != ".csv":
+            raise HTTPException(status_code = 422, detail = f"Expected a .csv file: {path.name}")
+
+        # Try to read the CSV - map common pandas issues to friendly HTTP errors
+        try:
+            df = pd.read_csv(path)
+        except EmptyDataError:
+            # An empty file raises EmptyDataError - align the message with df.empty case below
+            raise HTTPException(status_code = 422, detail = "Dataset is empty (no rows).")
+        except (ParserError, UnicodeDecodeError) as e:
+            # ParserError: malformed CSV. UnicodeDecodeError: nontext/binary or wrong encoding
+            logger.exception("Invalid/unsupported CSV content for explicit data_path.")
+            raise HTTPException(status_code = 422, detail = f"Invalid CSV content: {e}")
+        except Exception:
+            # Any unexpected read error — log stack for diagnostics
+            logger.exception("Unexpected error reading explicit data_path.")
+            raise HTTPException(status_code = 500, detail = "Failed to read dataset")
+        
+    else:
+        # Implicit - automatically select latest dataset via DataLoader
+        df = DataLoader().load_latest_data()    # prefers combined_data.csv, else newest *.csv file
+        if df is None:
+            # Nothing to train on (no CSVs found at all)
+            raise HTTPException(status_code = 404, detail = "No dataset found for training")
+
+    # A CSV can exist but contain zero rows (or filter to empty)
+    if df.empty:
+        raise HTTPException(status_code = 422, detail = "Dataset is empty (no rows).")
+
+    # Train model (delegate to ModelManager)
+    try:
+        # The manager handles config lookup, model construction, fitting,
+        # and artifact persistence - returning a small summary dictionary.
+        result = manager.train(model_name, df)
+        return result
+    except ValueError as ve:
+        # Domain/config validation surfaced by manager/models (e.g., required keys missing)
+        logger.exception("Validation/config error during training.")
+        raise HTTPException(status_code = 422, detail = str(ve))
+    except Exception:
+        # Any other unexpected error path — log it with stack
+        logger.exception("Unexpected error during training.")
+        raise HTTPException(status_code = 500, detail = "Internal server error")

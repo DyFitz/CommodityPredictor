@@ -1,73 +1,94 @@
 """
-This module sets up and configures logging for the backend application.
-
-* This function has not been fully implemented yet throughout the code.
+Centralised logging configuration for the backend.
 
 Purpose:
-    Centralised logging ensures that all parts of the backend application write logs 
-    to a consistent location with the same format and log level. This file configures 
-    both file logging (persistent logs written locally) and console logging 
-    (real-time output to the terminal).
 
-Structure:
-    - LOGS_DIR: the directory where log files are stored (at the repository root);
-    - LOG_FILE_PATH: the specific file where logs are recorded;
-    - setup_logger(): the function to create and configure a logger instance.
+    Provide a small, reusable helper that configures both:
+    - A file handler (persistent logs written locally);
+    - A console handler (logs shown in the terminal).
+
+Usage (called once at startup in app/app.py).
 """
+from __future__ import annotations
 
-import logging
-from pathlib import Path
+import logging              # logger
+from pathlib import Path    # # safe filesystem paths
 
-# Define the directory for logs at the project root level.
-# This ensures logs are stored outside of backend/ and frontend/
-# so they are accessible regardless of service boundaries.
-LOGS_DIR = (Path(__file__).resolve().parents[2] / "logs")
-LOGS_DIR.mkdir(parents=True, exist_ok=True)
-
-# Full path to the log file where all log entries are stored.
-LOG_FILE_PATH = LOGS_DIR / "server.log"
-
-def setup_logger(name: str = "opus_equi") -> logging.Logger:
+class LoggerConfig:
     """
-    Create and configure a logger instance for the application.
+    Configure and return a named logger with file plus console handlers.
 
     Parameters:
-        - name : str
 
-    Returns:
-        - logging.Logger, a fully configured logger that writes to both a file and the console.
+        logs_dir : Path | None
+            Base directory where the log file will be written. If None, this class
+            derives a default /backend/logs folder relative to this file.
+        filename : str
+            Log file name inside logs_dir. Default is "server.log".
 
-    Behaviour:
-        - If a logger with the given name already exists and has handlers, 
-        it is returned as is (to prevent duplicate log messages);
-        - Sets the log level to INFO (logs INFO, WARNING, ERROR, CRITICAL);
-        - Configures a consistent log message format: timestamp - logger_name - log_level - message;
-        - Adds:
-            1) FileHandler -> persists logs to LOG_FILE_PATH;
-            2) StreamHandler -> outputs logs to the console.
+    Design:
+
+        - Keep the logger name application specific (default "opus_equi") so other
+        libraries' root loggers are unaffected.
+        - Ensure the logs directory exists upfront to prevent handler failures.
     """
-    logger = logging.getLogger(name)
+    def __init__(self, logs_dir: Path | None = None, filename: str = "server.log") -> None:
+        """
+        Initialise the logs directory and compute the absolute log file path.
 
-    # Avoid adding handlers twice if logger already configured
-    if logger.handlers:
+        Parameters:
+
+            logs_dir : Path | None
+                Optional explicit logs directory. If omitted, compute a default
+                /backend/logs path using Path(__file__).resolve().parents[2].
+            filename : str
+                File name for the log file (e.g., "server.log").
+        """
+        # Use the provided directory, or compute /backend/logs`
+        base = logs_dir or (Path(__file__).resolve().parents[2] / "logs")
+        base.mkdir(parents=True, exist_ok=True) # safe if it already exists
+
+        # Store the full path to the final log file
+        self.log_file_path = base / filename
+
+    def setup_logger(self, name: str = "opus_equi") -> logging.Logger:
+        """
+        Create a configured logger with file plus console handlers.
+
+        Parameters:
+
+            name : str
+                The logger name to configure. Use the same name everywhere
+                (default: "opus_equi") and retrieve it with logging.getLogger(name).
+
+        Returns:
+
+            logging.Logger
+                The configured logger instance.
+        """
+        logger = logging.getLogger(name)    # fetch the named logger
+
+        # If this logger already has handlers, it's already configured so just return it
+        if logger.handlers:
+            return logger
+
+        # Set the baseline level for this logger (handlers can further filter)
+        logger.setLevel(logging.INFO)
+
+        # Define a simple, readable format including timestamp, logger name, level, and message
+        formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+        # Writes locally for auditing and debugging
+        file_handler = logging.FileHandler(self.log_file_path, encoding="utf-8")    # persistent file
+        file_handler.setLevel(logging.INFO)                                         # write info and above to the file
+        file_handler.setFormatter(formatter)                                        # apply the shared formatter
+        logger.addHandler(file_handler)                                             # attach to the named logger
+
+        # Prints to the console (stderr by default)
+        stream_handler = logging.StreamHandler()    # console output for local dev/container logs
+        stream_handler.setLevel(logging.INFO)       # print info and above
+        stream_handler.setFormatter(formatter)      # same readable format
+        logger.addHandler(stream_handler)           # attach to the named logger
+
+        # Return the fully configured logger
         return logger
-
-    # Set minimum severity level to INFO (ignore DEBUG unless changed)
-    logger.setLevel(logging.INFO)
-
-    # Define a standard log message format
-    fmt = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-
-    # File Handler (persistent logs)
-    fh = logging.FileHandler(LOG_FILE_PATH, encoding="utf-8")
-    fh.setLevel(logging.INFO)   # Only log INFO and above
-    fh.setFormatter(fmt)    # Apply formatting
-    logger.addHandler(fh)   # Attach file handler to logger
-
-    # Stream Handler (console logs)
-    sh = logging.StreamHandler()
-    sh.setLevel(logging.INFO)
-    sh.setFormatter(fmt)
-    logger.addHandler(sh)
-
-    return logger

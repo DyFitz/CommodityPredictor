@@ -1,72 +1,117 @@
 """
-This module provides utility functions for locating and loading CSV data files
-used by the backend ML system.
+DataLoader — minimal CSV fetching utilities for the app.
 
-Responsibilities:
-    - Determining the most recent CSV file in a target directory;
-    - Loading that file into a pandas DataFrame for further processing.
-
-Key points:
-    - This module avoids mutating the data — no preprocessing, validation,
-    or feature engineering is done here. That is handled by other components;
-    - The functions are general enough to work on any CSV in the data directory.
+    - This module just finds and reads CSVs.
+    - Schema checks (e.g., presence of a date column) belong to services/models.
 """
+from __future__ import annotations
 
-from pathlib import Path    # filesystem handling
-import pandas as pd # for reading CSV files
+from pathlib import Path    # safe filesystem paths
+import pandas as pd         # used only to read CSVs into DataFrames
 
-# Determine the absolute path to the app directory (parent of current file's folder)
-APP_DIR  = Path(__file__).resolve().parents[1]
 
-# Define the location where all data CSV files will be stored: app/data
-DATA_DIR = APP_DIR / "data"
-
-# Ensure the data directory exists so other parts of the system can write/read files
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-def latest_csv(path: Path | None = None) -> Path | None:
+class DataLoader:
     """
-    Find the most recently modified CSV file in the given directory.
+    Load CSV datasets from the application.
 
     Parameters:
-        - path : Path | None;
-        - Optional custom directory to search in. If None, defaults to DATA_DIR.
 
-    Returns:
-        - Path | None;
-        - The Path to the latest CSV file, or None if no CSV files exist.
+        app_dir : Path | None
+            Root app directory. If None, inferred from this file's location.
+        data_subdir : str
+            Subdirectory under app_dir where CSVs are stored. Default: "data".
+        combined_name : str
+            Canonical combined CSV filename. Default: "combined_data.csv".
 
-    - Sorting is done by modification time (most recent first);
-    - This function does not open the file, just returns the path;
-    - Used by training and prediction routines to always operate
-    on the most up-to-date dataset.
+    Instances stateless apart from computed paths. Construct one whenever 
+    a CSV needs read, or reuse the same instance.
     """
-    folder = Path(path) if path else DATA_DIR
+    def __init__(self, app_directory: Path | None = None, data_subdirectory: str = "data",
+                 combined_name: str = "combined_data.csv") -> None:
+        
+        # If caller didn't provide app_dir, infer it from the root
+        self.app_dir = app_directory or Path(__file__).resolve().parents[1]
 
-    # Sort all CSV files by last modified time, descending
-    files = sorted(folder.glob("*.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return files[0] if files else None
+        # Set the data directory (e.g., /backend/app/data) and make sure it exists
+        self.data_dir = self.app_dir / data_subdirectory
+        self.data_dir.mkdir(parents = True, exist_ok = True)    # safe if already exists
 
-def load_latest_data(path: Path | None = None) -> pd.DataFrame | None:
-    """
-    Load the most recent CSV into a pandas DataFrame without altering its content.
+        # Remember the latest combined filename and absolute path
+        self.combined_name = combined_name
+        self.combined_path = self.data_dir / self.combined_name
 
-    Parameters:
-        - path : Path | None;
-        - Optional custom directory to search in. If None, defaults to DATA_DIR.
+    def load_combined_data(self) -> pd.DataFrame | None:
+        """
+        Load the canonical combined CSV if it exists.
 
-    Returns:
-        - pd.DataFrame | None;
-        - The loaded DataFrame if a CSV exists, or None if no CSV was found.
+        Returns:
 
-    - No additional columns are added or removed here;
-    - No missing value handling or type conversion is done as downstream
-    services are responsible for preprocessing;
-    - This function is safe to call in contexts where raw data is required.
-    """
-    csv = latest_csv(path)
-    if not csv:
-        return None
-    
-    # Load CSV data into memory
-    return pd.read_csv(csv)
+            pd.DataFrame | None
+                - DataFrame of combined_data.csv if present
+                - None if the file does not exist
+        """
+        # Check for the canonical file first - return it if found
+        if self.combined_path.exists():
+            return pd.read_csv(self.combined_path)
+        return None # otherwise signal "not available" to the caller
+
+    def latest_csv(self, path: Path | None = None) -> Path | None:
+        """
+        Find the most recently modified CSV in a target directory.
+
+        Parameters:
+
+            path : Path | None
+                Directory to scan. Defaults to this instance's data_dir.
+
+        Returns:
+
+            Path | None
+                - Path to the newest .csv file by modification time
+                - None if no CSV files are present
+        """
+        # Use provided folder or default to the instance's data directory
+        folder = Path(path) if path else self.data_dir
+
+        # Collect all CSV files in the folder
+        files = list(folder.glob("*.csv"))
+        if not files:
+            return None
+        
+        # Sort by last modified time (descending) and pick the newest
+        files.sort(key  =lambda file_path: file_path.stat().st_mtime, reverse = True)
+        return files[0]
+
+    def load_latest_data(self, path: Path | None = None) -> pd.DataFrame | None:
+        """
+        Load a CSV for downstream processing with this preference order:
+
+            1) app/data/combined_data.csv (if present)
+            2) otherwise, the most recently modified CSV in the folder
+
+        Parameters:
+
+            path : Path | None
+                Optional directory to search for the latest CSV if the canonical
+                combined file is not present. Defaults to this instance's data_dir.
+
+        Returns:
+
+            pd.DataFrame | None
+                - DataFrame of the canonical combined file, if available
+                - OR DataFrame of the newest CSV in the directory
+                - OR None if no CSVs were found
+        """
+        # First try to load the canonical combined dataset
+        combined = self.load_combined_data()
+        if combined is not None:
+            return combined
+
+        # Otherwise, locate the newest CSV in the target directory
+        csv_path = self.latest_csv(path)
+        if not csv_path:
+            # No CSVs at all then signal caller to handle "no data" case
+            return None
+        
+        # Read and return the newest CSV
+        return pd.read_csv(csv_path)
