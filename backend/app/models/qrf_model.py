@@ -219,88 +219,74 @@ class QRFModel(BaseForecastModel):
                 {'model': 'QRF', 'date': 'YYYY-MM-DD', 'lower': float, 'median': float, 'upper': float}
                 The last day's forecast if iterating forward - otherwise the in-sample result.
         """
-        # Recompute full features to mirror training preparation exactly
         df_full, _, _, feature_columns = self._prepare_training_data(df)
         self.feature_columns = feature_columns
-        dfh = df_full.copy()
+        df_history = df_full.copy()
 
-        last_known = pd.to_datetime(dfh[DATE_COLUMN].max())
+        last_known = pd.to_datetime(df_history[DATE_COLUMN].max())
         target_dt = pd.to_datetime(target_date)
 
-        # In-sample (use closest available row <= target_dt)
         if target_dt <= last_known:
-            # Prefer the exact row - if missing, take the closest previous row
-            row = dfh.loc[dfh[DATE_COLUMN] == target_dt]
+            # exact row if present, else closest previous row
+            row = df_history.loc[df_history[DATE_COLUMN] == target_dt]
             if row.empty:
-                row = dfh.loc[dfh[DATE_COLUMN] <= target_dt].tail(1)
+                row = df_history.loc[df_history[DATE_COLUMN] <= target_dt].tail(1)
             if row.empty:
-                # No data on/before the requested date
                 raise ValueError(f"No data available on or before {target_dt.date()} for prediction.")
 
-            # Extract the feature vector(s) for this row
-            X_matrix = row[self.feature_columns].to_numpy()
-            if X_matrix.shape[0] == 0:
-                raise ValueError("Prepared feature row is empty after alignment; cannot predict.")
-
-            # Compute quantiles from per tree distributions
-            prediction = self._rf_quantiles(X_matrix)
-            return {"model": "QRF",
-                    "date": target_dt.strftime("%Y-%m-%d"),
-                    "lower": float(prediction.get(0.05, [np.nan])[0]),
-                    "median": float(prediction.get(0.5, [np.nan])[0]),
-                    "upper": float(prediction.get(0.95, [np.nan])[0]),
+            actual = float(row[TARGET_COLUMN].iloc[0])
+            return {
+                "model": "QRF",
+                "date": target_dt.strftime("%Y-%m-%d"),
+                "lower": None,
+                "median": actual,   # actual observed value
+                "upper": None,
             }
 
         # Future dates - recursive forecasting day to day
-        # Build an initial buffer of recent target values to populate lag features
-        series = dfh[TARGET_COLUMN].tolist()
+        series = df_history[TARGET_COLUMN].tolist()
         max_lag = max(self.lags) if self.lags else 1
-        # If the history is shorter than max_lag, pad by repeating the last value
         buffer = series[-max_lag:] if len(series) >= max_lag else [series[-1]] * max_lag
 
-        # Prepare "recent" window for rolling mean (if enabled)
         recent = None
         if self.rolling_window:
             window = int(self.rolling_window)
             recent = series[-window:] if len(series) >= window else series[-len(series):]
 
-        # Remember the last known feature row so we can persist exogenous features
-        last_known_row = dfh[self.feature_columns].iloc[-1]
+        last_known_row = df_history[self.feature_columns].iloc[-1]
 
-        # Iterate forward one calendar day at a time until reaching target_dt
         current = last_known + timedelta(days = 1)
-        final = None    # will hold the last day's forecast dict
+        final = None
+        trajectory: list[dict] = []   # collect all daily predictions
+
         while current <= target_dt:
-            # Build a single row feature frame for this day
             row = self._feature_row_for_date(current, last_known_row, buffer, recent)
 
-            # Predict quantiles for the single row
             X_matrix = row.to_numpy()
             prediction = self._rf_quantiles(X_matrix)
 
-            # Use the predicted median as the next "observed" target to advance buffers
             median_value = float(prediction.get(0.5, [np.nan])[0])
 
-            # Update lag buffer with the new value - keep only the last max_lag
             buffer = (buffer + [median_value])[-max_lag:]
-
-            # Update rolling window if enabled - keep last rolling_window values
             if self.rolling_window:
                 recent = (recent + [median_value])[-int(self.rolling_window):] if recent else [median_value]
 
-            # Record this day's forecast - overwritten until reaching target_dt
-            final = {"model": "QRF",
-                     "date": current.strftime("%Y-%m-%d"),
-                     "lower": float(prediction.get(0.05, [np.nan])[0]),
-                     "median": median_value,
-                     "upper": float(prediction.get(0.95, [np.nan])[0]),
+            day_result = {
+                "model": "QRF",
+                "date": current.strftime("%Y-%m-%d"),
+                "lower": float(prediction.get(0.05, [np.nan])[0]),
+                "median": median_value,
+                "upper": float(prediction.get(0.95, [np.nan])[0]),
             }
+            trajectory.append(day_result)
+            final = day_result
 
-            # Advance one day
             current += timedelta(days = 1)
 
-        # Return the last forecast produced (i.e., for target_dt)
-        return final
+        # Return the last forecast produced (for target_dt) plus the full path
+        final_with_path = dict(final)
+        final_with_path["trajectory"] = trajectory
+        return final_with_path
 
     def save(self, path: Path):
         """

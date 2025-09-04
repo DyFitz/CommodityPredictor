@@ -18,14 +18,22 @@
  * 
 */
 
+/*
+ * ViewModel for the Analysis window.
+ * Keeps existing public surface (properties/commands/method names) identical.
+ */
 using CommodityPredictorUI.Base;
+using CommodityPredictorUI.Charting;
+using CommodityPredictorUI.Serialization;
 using Microsoft.Win32;
-using System;
+using OxyPlot;
+using OxyPlot.Axes;
+using OxyPlot.Legends;
+using OxyPlot.Series;
+using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
-using System.Text;
-using System.Text.Json;
-using System.Threading.Tasks;
+using System.Text.RegularExpressions;
 using System.Windows.Input;
 
 namespace CommodityPredictorUI.ViewModels
@@ -33,7 +41,6 @@ namespace CommodityPredictorUI.ViewModels
     // Sealed as it won't be subclassed
     public sealed class AnalysisVM : BaseVM
     {
-
         // One shared HttpClient for the whole app as sockets are
         // reused and it avoids exhausting ports. The base address
         // aligns with the one running on the FastAPI backend.
@@ -46,8 +53,9 @@ namespace CommodityPredictorUI.ViewModels
         private bool _isBusy;
         private string _status = "Ready";
         private string _dateInput = "";
-        private string _selectedModel = "qrf";
-        private string _predictionJson = "";
+        private string _selectedModel = "";
+
+        private PlotModel _chart;
 
         // Constructor to wire up commands - XAML buttons is also bound to these
         public AnalysisVM()
@@ -56,7 +64,35 @@ namespace CommodityPredictorUI.ViewModels
             UploadCommand = new BaseUI(async _ => await DoUploadAsync(), _ => !IsBusy);
             TrainCommand = new BaseUI(async _ => await DoTrainAsync(), _ => !IsBusy);
             PredictCommand = new BaseUI(async _ => await DoPredictAsync(), _ => !IsBusy && IsIsoDate(DateInput));
+
+            InitChart();
         }
+        public PlotModel Chart
+        {
+            get => _chart;
+            private set => SetProperty(ref _chart, value);
+        }
+
+        // Series kept as fields so we can clear/fill efficiently
+        private readonly LineSeries _observedSeries = new()
+        {
+            Title = "Observed",
+            StrokeThickness = 2
+        };
+
+        private readonly LineSeries _medianSeries = new()
+        {
+            Title = "Median",
+            StrokeThickness = 2
+        };
+
+        private readonly AreaSeries _intervalSeries = new()
+        {
+            Title = "5–95% interval",
+            StrokeThickness = 1,
+            // semi-transparent sky blue
+            Fill = OxyColor.FromArgb(60, OxyColors.SkyBlue.R, OxyColors.SkyBlue.G, OxyColors.SkyBlue.B)
+        };
 
         // True while HTTP call or file dialog is active.
         // When this changes WPF checks CanExecute so button clicking is either enabled or disabled.
@@ -66,9 +102,7 @@ namespace CommodityPredictorUI.ViewModels
             private set
             {
                 if (SetProperty(ref _isBusy, value))
-                {
                     CommandManager.InvalidateRequerySuggested();
-                }
             }
         }
 
@@ -87,44 +121,25 @@ namespace CommodityPredictorUI.ViewModels
             set
             {
                 if (SetProperty(ref _dateInput, value))
-                {
                     CommandManager.InvalidateRequerySuggested();
-                }
             }
         }
 
-        // Model name sent to the backend. Defaults to "qrf" for now since it's all that's available.
-        // Will be changed/removed once new model(s) is/are added.
+        // Will be changed once a new model is added
         public string SelectedModel
         {
             get => _selectedModel;
             set
             {
-                var v = string.IsNullOrWhiteSpace(value) ? "qrf" : value.Trim();
+                var v = string.IsNullOrWhiteSpace(value) ? "" : value.Trim();
                 SetProperty(ref _selectedModel, v);
             }
         }
 
-        // Raw JSON returned by /predict python function
-        public string PredictionJson
-        {
-            get => _predictionJson;
-            private set => SetProperty(ref _predictionJson, value);
-        }
-
         // Commands the view binds to. Using BaseUI directly is fine for this basic working model
-        public BaseUI UploadCommand 
-        { 
-            get; 
-        }
-        public BaseUI TrainCommand 
-        { 
-            get; 
-        }
-        public BaseUI PredictCommand 
-        { 
-            get; 
-        }
+        public BaseUI UploadCommand { get; }
+        public BaseUI TrainCommand { get; }
+        public BaseUI PredictCommand { get; }
 
         // Opens a file picker, posts CSVs to /upload and updates Status
         private async Task DoUploadAsync()
@@ -152,15 +167,14 @@ namespace CommodityPredictorUI.ViewModels
                 // Build a multipart/form-data payload where each file is named "files"
                 Status = "Uploading...";
                 using var form = new MultipartFormDataContent();
-
                 foreach (var path in dlg.FileNames)
                 {
                     if (!File.Exists(path)) continue;
                     form.Add(new StreamContent(File.OpenRead(path)), "files", Path.GetFileName(path));
                 }
 
-                // POST /upload/?dedup=false — this matches the FastAPI route on the backend
-                using var resp = await Http.PostAsync("/upload/?dedup=false", form).ConfigureAwait(false);
+                // POST "/upload/?dedup=true" this matches the FastAPI route on the backend
+                using var resp = await Http.PostAsync("/upload?dedup=true", form).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
 
                 Status = "Upload complete.";
@@ -170,10 +184,7 @@ namespace CommodityPredictorUI.ViewModels
                 Status = "Upload error.";
                 System.Diagnostics.Debug.WriteLine("[Upload] " + ex);
             }
-            finally
-            {
-                IsBusy = false;
-            }
+            finally { IsBusy = false; }
         }
 
         // Calls /train for the selected model and updates Status
@@ -182,12 +193,11 @@ namespace CommodityPredictorUI.ViewModels
             try
             {
                 IsBusy = true;
-                Status = "Training model: " + SelectedModel + "...";
+                Status = "Training model: " + SelectedModel + ".";
 
-                // /train/?model_name=qrf in this case since there is only one model available
-                var url = "/train/?model_name=" + Uri.EscapeDataString(SelectedModel);
+                var url = "/train/" + Uri.EscapeDataString(SelectedModel);
 
-                // No body required by the backend — POST with null content
+                // No body required by the backend  POST with null content
                 using var resp = await Http.PostAsync(url, content: null).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
 
@@ -198,10 +208,7 @@ namespace CommodityPredictorUI.ViewModels
                 Status = "Training error.";
                 System.Diagnostics.Debug.WriteLine("[Train] " + ex);
             }
-            finally
-            {
-                IsBusy = false;
-            }
+            finally { IsBusy = false; }
         }
 
         // Validates the date, calls /predict and pretty prints the JSON for display
@@ -210,7 +217,6 @@ namespace CommodityPredictorUI.ViewModels
             try
             {
                 IsBusy = true;
-                PredictionJson = ""; // Clear any previous result
                 Status = "Validating date...";
 
                 // Check for ISO format, backend also checks this
@@ -223,76 +229,97 @@ namespace CommodityPredictorUI.ViewModels
                 Status = "Requesting prediction...";
 
                 // Example would be /predict/?model_name=qrf&date=2025-09-01 (date the only variable here)
-                var url = "/predict/?model_name=" + Uri.EscapeDataString(SelectedModel) +
-                          "&date=" + Uri.EscapeDataString(DateInput);
+                var url = "/predict/" + Uri.EscapeDataString(SelectedModel) + "/" + Uri.EscapeDataString(DateInput);
 
-                using var resp = await Http.PostAsync(url, content: null).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
+                string raw = null!;
+                for (int attempt = 1; attempt <= 2; attempt++)
+                {
+                    try
+                    {
+                        using var resp = await Http.GetAsync(url).ConfigureAwait(false);
+                        resp.EnsureSuccessStatusCode();
+                        raw = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        break;
+                    }
+                    catch (HttpRequestException ex) when (attempt == 1)
+                    {
+                        System.Diagnostics.Debug.WriteLine("[Predict] transient error, retrying once: " + ex.Message);
+                        await Task.Delay(200);
+                    }
+                }
 
-                // Raw JSON format shown
-                var raw = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                PredictionJson = TryPretty(raw);
-                Status = "Prediction received.";
+                if (string.IsNullOrEmpty(raw))
+                {
+                    Status = "Prediction error.";
+                    return;
+                }
+
+                UpdateChartFromPredictionJson(raw);
             }
             catch (Exception ex)
             {
                 Status = "Prediction error.";
                 System.Diagnostics.Debug.WriteLine("[Predict] " + ex);
             }
-            finally
-            {
-                IsBusy = false;
-            }
+            finally { IsBusy = false; }
         }
 
         // ISO date check used above. Avoids DateTime parsing issues and keeps it predictable (backend will reject the wrong format)
-        private static bool IsIsoDate(string value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                return false;
-            }
-            if (value.Length != 10)
-            {
-                return false;
-            }
+        private static bool IsIsoDate(string value) =>
+            DateTime.TryParseExact(value, "yyyy-MM-dd", null,
+                System.Globalization.DateTimeStyles.None, out _);
 
-            return char.IsDigit(value[0]) &&
-                   char.IsDigit(value[1]) &&
-                   char.IsDigit(value[2]) &&
-                   char.IsDigit(value[3]) &&
-                   value[4] == '-' &&
-                   char.IsDigit(value[5]) &&
-                   char.IsDigit(value[6]) &&
-                   value[7] == '-' &&
-                   char.IsDigit(value[8]) &&
-                   char.IsDigit(value[9]);
+        // Chart setup: axes, legend, and series order
+        private void InitChart()
+        {
+            Chart = new PlotModel { Title = "Commodity Price Forecast" };
+
+            // Axes
+            Chart.Axes.Add(new DateTimeAxis
+            {
+                Position = AxisPosition.Bottom,
+                Title = "Date",
+                StringFormat = "yyyy-MM-dd",
+                MajorGridlineStyle = LineStyle.Solid,
+                MinorGridlineStyle = LineStyle.Dot
+            });
+
+            Chart.Axes.Add(new LinearAxis
+            {
+                Position = AxisPosition.Left,
+                Title = "Price",
+                MajorGridlineStyle = LineStyle.Solid,
+                MinorGridlineStyle = LineStyle.Dot
+            });
+
+            // Legend (OxyPlot)
+            Chart.Legends.Add(new Legend { LegendPosition = LegendPosition.RightTop });
+
+            // Attach series in desired order: band, observed, median
+            Chart.Series.Add(_intervalSeries);
+            Chart.Series.Add(_observedSeries);
+            Chart.Series.Add(_medianSeries);
+
+            Chart.InvalidatePlot(false);
         }
 
-        // Indents the JSON for readability, if it's not JSON (it should always be) then return the original string
-        private static string TryPretty(string json)
+        // Parse JSON and refresh series
+        private void UpdateChartFromPredictionJson(string rawJson)
         {
             try
             {
-                using var doc = JsonDocument.Parse(json);
-                var options = new JsonWriterOptions 
-                { 
-                    Indented = true,
-                    // Stops unusual characters causing errors with the formatter
-                    Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-                };
-                using var stream = new MemoryStream();
-                using (var writer = new Utf8JsonWriter(stream, options))
-                {
-                    doc.WriteTo(writer);
-                }
+                // Convert raw JSON -> strongly typed DTO
+                var dto = PredictionParser.Parse(rawJson);
+                ChartSeriesBuilder.RefreshChart(Chart, _observedSeries, _medianSeries, _intervalSeries, dto);
 
-                return Encoding.UTF8.GetString(stream.ToArray());
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Chart] obs={_observedSeries.Points.Count}, med={_medianSeries.Points.Count}, bandU={_intervalSeries.Points.Count}");
+                Status = "Prediction received.";
             }
-            catch
+            catch (Exception ex)
             {
-                // Returns the string even if it isn't in JSON format
-                return json ?? "";
+                Status = "Prediction error.";
+                System.Diagnostics.Debug.WriteLine("[Chart] Parse/update error: " + ex);
             }
         }
     }

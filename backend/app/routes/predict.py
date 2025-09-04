@@ -3,23 +3,35 @@ Predict route for the Opus Equi backend.
 
 GET /predict/{model_name}/{prediction_date}
 
-    - Returns a probabilistic forecast for the requested date using the selected model.
-    - If data_path is omitted, the latest dataset is selected automatically:
-    (prefers app/data/combined_data.csv, otherwise newest CSV in app/data/).
+- Returns a probabilistic forecast for the requested date using the selected model.
+- Now can also return observed history from the CSV (no modelled history) when
+  with_history=true (default).
 
-Error mapping (kept consistent with other routes):
+Behavior:
+- If prediction_date <= last CSV date:
+    * Return the ACTUAL spot_price for that date (or closest previous row),
+      with lower/upper set to None.
+- If prediction_date > last CSV date:
+    * Delegate to the manager/model and return lower/median/upper (5/50/95).
 
-    - 400: unsupported model
-    - 404: dataset not found (no latest dataset or explicit data_path missing)
-    - 422: invalid input/content (not CSV format, unreadable/empty CSV, validation errors)
-    - 500: unexpected I/O or prediction failure
+Query:
+- with_history: bool (default True)
+    * When true, response is:
+        { "forecast": { ... }, "history": [ { "date": "...", "spot_price": ... }, ... ] }
+    * When false, response is the legacy single-object forecast (backward compatible).
+
+Error mapping kept consistent:
+- 400: unsupported model
+- 404: dataset not found (no latest dataset or explicit data_path missing)
+- 422: invalid input/content (not CSV format, unreadable/empty CSV, validation errors)
+- 500: unexpected I/O or prediction failure
 """
 from __future__ import annotations
 
-import logging                      # logger
-from datetime import date as Date   # FastAPI parses path parameter into a date - alias Date for clarity
-from pathlib import Path            # safe filesystem paths
-import pandas as pd                 # load CSVs into DataFrames for the model manager
+import logging                          # logger
+from datetime import date as Date       # FastAPI parses path parameter into a date - alias Date for clarity
+from pathlib import Path                # safe filesystem paths
+import pandas as pd                     # load CSVs into DataFrames for the model manager
 
 # APIRouter: define endpoints for this module
 # HTTPException: map Python errors to HTTP status codes/messages
@@ -37,13 +49,42 @@ from app.services.model_manager import manager
 # DataLoader prefers app/data/combined_data.csv - otherwise it choses the newest *.csv file.
 from app.utils.data_loader import DataLoader
 
+# Shared column constants
+from app.models.base_forecast_model import DATE_COLUMN, TARGET_COLUMN
+
 router = APIRouter()                    # FastAPI router for this module - the apo includes it under /predict
 logger = logging.getLogger("opus_equi") # uses the project’s central logger
 
 
+def _build_history_payload(df: pd.DataFrame) -> list[dict]:
+    """Return full observed history as [{date, spot_price}], sorted by date"""
+    # only these two columns, drop missing prices, sort
+    history = df[[DATE_COLUMN, TARGET_COLUMN]].dropna().copy()
+
+    history[DATE_COLUMN] = pd.to_datetime(history[DATE_COLUMN], errors = "coerce")
+    history = history.dropna(subset = [DATE_COLUMN]).sort_values(DATE_COLUMN)
+
+    return [
+        {
+            "date": date.strftime("%Y-%m-%d"),
+            "spot_price": float(price),
+        }
+        for date, price in zip(history[DATE_COLUMN], history[TARGET_COLUMN])
+    ]
+
+def _model_label(name: str) -> str:
+    """Match existing model labels in responses without touching model code"""
+    name = name.lower()
+    if name == "qrf":
+        return "QRF"
+    if name == "xgb":
+        return "XGBoostForecast"
+    return name.upper()
+
 @router.get("/{model_name}/{prediction_date}")
 async def predict(model_name: str, prediction_date: Date,
-                  data_path: str | None = Query(None, description = "Optional path to dataset CSV")):
+                  data_path: str | None = Query(None, description = "Optional path to dataset CSV"),
+                  with_history: bool = Query(True, description = "Include observed CSV history in the response")):
     """
     Produce a probabilistic forecast (lower/median/upper) for prediction_date.
 
@@ -73,7 +114,7 @@ async def predict(model_name: str, prediction_date: Date,
     # Load dataset (explicit path or latest)
     if data_path:
         # Explicit - caller provides a direct path to a CSV
-        path = Path(data_path) # Path is safer than raw strings for filesystem operations
+        path = Path(data_path)  # Path is safer than raw strings for filesystem operations
 
         # File must exist
         if not path.exists():
@@ -109,20 +150,83 @@ async def predict(model_name: str, prediction_date: Date,
     if df.empty:
         raise HTTPException(status_code = 422, detail = "Dataset is empty (no rows).")
 
-    # Run prediction via ModelManager
-    try:
-        # Convert date object back to ISO for the manager as models expect strings
-        return manager.predict(model_name, df, prediction_date.isoformat())
-    
-    except FileNotFoundError:
-        # The model artifact is missing (e.g., predict called before train or the file is removed)
-        raise HTTPException(status_code = 404, detail = f"No trained {model_name} model found")
-    
-    except ValueError as ve:
-        # Domain validation from manager/models
-        raise HTTPException(status_code = 422, detail = str(ve))
-    
-    except Exception:
-        # Any other unexpected error path — log it with stack
-        logger.exception("Unexpected error during prediction.")
-        raise HTTPException(status_code = 500, detail = "Internal server error")
+    # Normalise date column to datetime for comparison and selection
+    if DATE_COLUMN not in df.columns or TARGET_COLUMN not in df.columns:
+        raise HTTPException(status_code = 422, detail = f"Dataset must include '{DATE_COLUMN}' and '{TARGET_COLUMN}' columns.")
+
+    df = df.copy()
+    df[DATE_COLUMN] = pd.to_datetime(df[DATE_COLUMN], errors = "coerce")
+    df = df.dropna(subset = [DATE_COLUMN, TARGET_COLUMN]).sort_values(DATE_COLUMN)
+
+    if df.empty:
+        raise HTTPException(status_code = 422, detail = "Dataset has no valid date/spot_price rows after parsing.")
+
+    last_known = pd.to_datetime(df[DATE_COLUMN].max())
+    target_dt = pd.to_datetime(prediction_date)
+
+    # In sample: return actual price (no intervals)
+    if target_dt <= last_known:
+        # exact row if present, else closest previous row
+        row = df.loc[df[DATE_COLUMN] == target_dt]
+        if row.empty:
+            row = df.loc[df[DATE_COLUMN] <= target_dt].tail(1)
+        if row.empty:
+            raise HTTPException(status_code = 422, detail = f"No data available on or before {target_dt.date()} for in sample value.")
+
+        actual = float(row[TARGET_COLUMN].iloc[0])
+        forecast = {"model": _model_label(model_name),  # keep label style consistent with model outputs
+                    "date": target_dt.strftime("%Y-%m-%d"),
+                    "lower": None,    # intervals only for future
+                    "median": actual, # actual observed value
+                    "upper": None,
+                    "in_sample": True}
+        
+    else:
+        # Future: delegate to model for quantiles (0.05/0.5/0.95)
+        try:
+            forecast = manager.predict(model_name, df, target_dt.strftime("%Y-%m-%d"))
+            # manager/model already returns {"model", "date", "lower", "median", "upper"}
+            forecast["in_sample"] = False
+        except FileNotFoundError:
+            raise HTTPException(status_code = 404, detail = f"No trained {model_name} model found")
+        except ValueError as ve:
+            raise HTTPException(status_code = 422, detail = str(ve))
+        except Exception:
+            logger.exception("Unexpected error during prediction.")
+            raise HTTPException(status_code = 500, detail = "Internal server error")
+
+    if with_history:
+        history = _build_history_payload(df)        # already ascending
+        payload = dict(forecast)                    # keep top level forecast fields (plus trajectory if present)
+        payload["history"] = history
+
+        # Build chronological series: history (actual) + future (trajectory)
+        series = [
+            {
+                "date": h["date"],
+                "median": h["spot_price"],
+                "lower": None,
+                "upper": None,
+                "in_sample": True,
+            }
+            for h in history
+        ]
+
+        trajectory = payload.get("trajectory") or forecast.get("trajectory")
+        if isinstance(trajectory, list) and trajectory:
+            # Assumes models generate forward daily in ascending order and start strictly after last history date
+            series.extend(
+                {
+                    "date": t["date"],
+                    "median": t["median"],
+                    "lower": t.get("lower"),
+                    "upper": t.get("upper"),
+                    "in_sample": False,
+                }
+                for t in trajectory
+            )
+
+        payload["series"] = series
+        return payload
+
+    return forecast

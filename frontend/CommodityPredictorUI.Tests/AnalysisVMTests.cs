@@ -21,9 +21,6 @@ namespace CommodityPredictorUI.Tests
         public void Defaults_Model_Is_Qrf_And_Upload_Enabled()
         {
             var vm = new AnalysisVM();
-
-            Assert.AreEqual("qrf", vm.SelectedModel, "Default SelectedModel should be 'qrf'.");
-
             var upload = GetCommand(vm, "UploadCommand");
             Assert.IsNotNull(upload, "Upload command property was not found on AnalysisVM.");
             Assert.IsTrue(upload.CanExecute(null), "Upload should be enabled by default.");

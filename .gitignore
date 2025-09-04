@@ -20,6 +20,9 @@ backend/app/data/*.json
 backend/app/models/*.joblib
 backend/app/models/*.pkl
 
+# Ignore the backend examples folder
+backend/examples/*.csv
+
 # Pytest cache
 .pytest_cache/
 

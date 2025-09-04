@@ -79,7 +79,7 @@ class DataLoader:
             return None
         
         # Sort by last modified time (descending) and pick the newest
-        files.sort(key  =lambda file_path: file_path.stat().st_mtime, reverse = True)
+        files.sort(key = lambda file_path: file_path.stat().st_mtime, reverse = True)
         return files[0]
 
     def load_latest_data(self, path: Path | None = None) -> pd.DataFrame | None:

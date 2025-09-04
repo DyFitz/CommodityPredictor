@@ -263,7 +263,7 @@ class CombineCSV:
 
         # Apply all renames at once for clarity and log what changed
         if rename_map:
-            df = df.rename(columns=rename_map)
+            df = df.rename(columns = rename_map)
             logger.info(f"Disambiguated columns for file #{file_index + 1}: {rename_map}")
 
         return df
