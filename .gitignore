@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 
 # Env
 .venv/
@@ -14,19 +15,15 @@ ENV/
 logs/
 *.log
 
-# Backend data & models (generated)
-backend/app/data/*.csv
-backend/app/data/*.json
+# Models and data generated
 backend/app/models/*.joblib
-backend/app/models/*.pkl
+backend/app/data/combined_data.csv
+backend/app/data/combined_data_*.csv
+!backend/tests/testdata/*.csv
+!backend/tests/testdata/*.json
+!frontend/CommodityPredictorUI.Tests/TestData/*.csv
 
-# Ignore the backend examples folder
-backend/examples/*.csv
-
-# Pytest cache
-.pytest_cache/
-
-# VS / .NET
+# VS/.NET
 .vs/
 *.user
 *.suo
@@ -37,6 +34,8 @@ frontend/CommodityPredictorUI/obj/
 *.pdb
 *.userosscache
 *.sln.docstates
+*.csproj.user
+*.vbproj.user
 
 # Test output
 **/TestResults/

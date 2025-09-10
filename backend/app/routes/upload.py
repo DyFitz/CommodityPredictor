@@ -29,7 +29,6 @@ from __future__ import annotations
 # Query: declare/validate optional query params (e.g., data_path)
 from fastapi import APIRouter, UploadFile, File, Query, HTTPException
 from pathlib import Path        # safe filesystem paths
-from typing import List         # precise type for the files collection
 import logging                  # logger
 
 # Handles saving uploaded CSVs with unique names, deduplication on request, outer join on date
@@ -42,7 +41,7 @@ logger = logging.getLogger("opus_equi") # uses the project’s central logger
 service = CombineCSV(base_directory = Path("app/data"), combined_name = "combined_data.csv")
 
 @router.post("")
-async def upload(files: List[UploadFile] = File(None, description = "Upload one or more CSVs."),
+async def upload(files: list[UploadFile] = File(None, description = "Upload one or more CSVs."),
                  dedup: bool = Query(True, description = "Skip saving duplicates within this request.")):
     """
     Upload CSV files and combine the most recent batch into a consolidated dataset.

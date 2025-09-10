@@ -27,7 +27,6 @@ Error mapping:
 from __future__ import annotations
 
 from pathlib import Path                # safe filesystem paths
-from typing import List, Set            # precise types for readability
 from fastapi import UploadFile          # FastAPI's streamed file abstraction for multipart/form data
 import pandas as pd                     # Pandas for dataframes
 import uuid                             # short random IDs for unique filenames
@@ -67,9 +66,9 @@ class CombineCSV:
         self.combined_path = self.base_dir / self.combined_name
 
         # Tracks the exact files written by the most recent save_uploads() call.
-        self._last_saved_paths: List[Path] = []
+        self._last_saved_paths: list[Path] = []
 
-    def save_uploads(self, files: List[UploadFile], dedup: bool = True) -> List[Path]:
+    def save_uploads(self, files: list[UploadFile], dedup: bool = True) -> list[Path]:
         """
         Save raw uploaded CSVs into base_dir as <stem>_<uuid>.csv and remember the batch.
 
@@ -86,7 +85,7 @@ class CombineCSV:
             List[Path]
                 Absolute paths of files written to disk.
         """
-        saved_paths: List[Path] = []                        # accumulate successful writes
+        saved_paths: list[Path] = []                        # accumulate successful writes
         seen_hashes: set[str] = set() if dedup else set()   # content hashes for dedup
 
         for f in files:
@@ -156,9 +155,9 @@ class CombineCSV:
             raise FileNotFoundError("No files recorded from the latest upload to combine.")
 
         # Each DataFrame will be appended here after validation and renaming
-        dfs: List[pd.DataFrame] = []
+        dfs: list[pd.DataFrame] = []
         # Track non date column names already used as to suffix collisions
-        existing_columns: Set[str] = set()
+        existing_columns: set[str] = set()
 
         # Load and sanitise each CSV in the batch
         for file_index, csv_path in enumerate(csv_paths):
@@ -216,7 +215,7 @@ class CombineCSV:
         df[DATE_COLUMN] = pd.to_datetime(df[DATE_COLUMN])
         return df
 
-    def _disambiguate_non_date_columns(self, df: pd.DataFrame, file_index: int, existing: Set[str]) -> pd.DataFrame:
+    def _disambiguate_non_date_columns(self, df: pd.DataFrame, file_index: int, existing: set[str]) -> pd.DataFrame:
         """
         Ensure no non date column name collisions within the current batch.
 

@@ -196,37 +196,41 @@ async def predict(model_name: str, prediction_date: Date,
             raise HTTPException(status_code = 500, detail = "Internal server error")
 
     if with_history:
-        history = _build_history_payload(df)        # already ascending
+        # Build the observed history (date, spot_price) from the cleaned/ordered df
+        history = _build_history_payload(df)        # ascending by date
         payload = dict(forecast)                    # keep top level forecast fields (plus trajectory if present)
         payload["history"] = history
 
-        # Build chronological series: history (actual) + future (trajectory)
+        # Compose a single chronological series for charting
         series = [
             {
-                "date": h["date"],
-                "median": h["spot_price"],
-                "lower": None,
+                "date": hist["date"],
+                "median": hist["spot_price"],
+                "lower": None,                      # no intervals for in sample
                 "upper": None,
                 "in_sample": True,
             }
-            for h in history
+            for hist in history
         ]
 
+        # Models attach a forward trajectory list when forecasting future dates
         trajectory = payload.get("trajectory") or forecast.get("trajectory")
         if isinstance(trajectory, list) and trajectory:
             # Assumes models generate forward daily in ascending order and start strictly after last history date
             series.extend(
                 {
-                    "date": t["date"],
-                    "median": t["median"],
-                    "lower": t.get("lower"),
-                    "upper": t.get("upper"),
-                    "in_sample": False,
+                    "date": traj["date"],
+                    "median": traj["median"],
+                    "lower": traj.get("lower"),
+                    "upper": traj.get("upper"),
+                    "in_sample": False,         # mark as forecasted
                 }
-                for t in trajectory
+                for traj in trajectory
             )
 
+        # Attach concatenated time series for clients that want a single array to plot
         payload["series"] = series
         return payload
 
+    # When with_history is false, return only the forecast object
     return forecast

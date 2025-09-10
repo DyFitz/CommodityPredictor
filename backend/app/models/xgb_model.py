@@ -27,7 +27,6 @@ from __future__ import annotations
 
 from pathlib import Path                    # paths for artifacts
 from datetime import timedelta              # daily recursion for future forecasts
-from typing import Dict, List               # precise config/model typing
 import joblib                               # persistence for model objects
 import numpy as np                          # vectorised math and quantiles
 import pandas as pd                         # tabular data handling
@@ -74,13 +73,13 @@ class XGBoostForecastModel(BaseForecastModel):
         qs = config["quantiles"]
         if not isinstance(qs, (list, tuple)) or len(qs) == 0:
             raise ValueError("XGBoostForecastModel requires 'quantiles' as a non-empty list of floats.")
-        self.quantiles: List[float] = list(qs)
+        self.quantiles: list[float] = list(qs)
 
         # Training rounds (boosting iterations)
         self.n_estimators = int(config["n_estimators"])
 
         # XGBoost parameter dictionary for xgb.train
-        self.xgb_params: Dict[str, float | int] = {"objective": "reg:squarederror",
+        self.xgb_params: dict[str, float | int] = {"objective": "reg:squarederror",
                                                    "max_depth": int(config["max_depth"]),
                                                    "eta": float(config["learning_rate"]),
                                                    "subsample": float(config["subsample"]),
@@ -91,7 +90,7 @@ class XGBoostForecastModel(BaseForecastModel):
                                                 }
 
         # Storage for trained boosters, one per quantile: {quantile: Booster}
-        self.models: Dict[float, xgb.Booster] = {}
+        self.models: dict[float, xgb.Booster] = {}
 
     @staticmethod
     def _pinball_loss(quantile: float):
@@ -164,7 +163,7 @@ class XGBoostForecastModel(BaseForecastModel):
             # Store trained booster under its quantile key
             self.models[quantile] = booster
 
-    def _closest_quantile(self, quantiles: List[float], target: float) -> float:
+    def _closest_quantile(self, quantiles: list[float], target: float) -> float:
         """
         Return the available quantile that is numerically closest to "target".
 
@@ -182,140 +181,106 @@ class XGBoostForecastModel(BaseForecastModel):
         """
         return min(quantiles, key = lambda candidate: abs(candidate - target))
 
-    def _feature_row_for_date(self, when: pd.Timestamp, last_known_row: pd.Series,
-                              buffer: List[float], recent: List[float] | None) -> pd.DataFrame:
-        """
-        Build a single row DataFrame with columns exactly matching self.feature_columns:
-            - time features for "when"
-            - lag_ and optional roll_ from buffer/recent
-            - exogenous features persisted from last_known_row
-        """
-        # Construct fresh time/cyclical features for the target timestamp
-        time_features = self._create_time_features(pd.Series([when]))
-
-        # Start the row as a copy to allow mutatation
-        row = time_features.copy()
-
-        # Add lag features of the target from the buffer tail
-        for lag in self.lags:
-            row[f"lag_{lag}"] = buffer[-lag]
-
-        # Add rolling mean of the target if enabled - else leave NaN
-        if self.rolling_window:
-            row[f"roll_{self.rolling_window}"] = float(np.mean(recent)) if recent else np.nan
-
-        # Persist exogenous feature values from the last known feature row
-        for column in self.feature_columns:
-            if column in row.columns:
-                continue    # already provided (time/lag/roll)
-            value = last_known_row.get(column, 0.0) # fallback to 0.0 if missing
-            row[column] = float(value) if pd.notna(value) else 0.0
-
-        # Ensure column order exactly matches training time feature order
-        row = row[self.feature_columns]
-        return row
-
     def predict(self, df: pd.DataFrame, target_date: str) -> dict:
         """
-        Produce lower/median/upper predictions for target_date.
-
-        Behaviour:
-
-            - Rebuilds features exactly as in training to ensure column alignment.
-            - If target_date is within the known history (<= last observed date), it
-            predicts on the exact row if present, otherwise on the closest previous row.
-            - If target_date is in the future, iteratively forecasts day to day,
-            using the model's median prediction to advance lag/rolling buffers.
+        Produce lower/median/upper predictions for a given target date.
 
         Parameters:
+
             df : pd.DataFrame
-                Raw dataset containing DATE_COLUMN, TARGET_COLUMN, and any exogenous features.
-                This is the same schema used during training (before feature engineering).
+                Raw dataset with DATE_COLUMN / TARGET_COLUMN and exogenous features.
             target_date : str
-                ISO date string (YYYY-MM-DD) for which a prediction is requested.
+                ISO date string (YYYY-MM-DD).
 
         Returns:
 
             dict
-                A single-day forecast dictionary:
-                {
-                "model": "XGBoostForecast",
-                "date": "YYYY-MM-DD",
-                "lower": float,         # closest available ≈ 5th percentile
-                "median": float,        # closest available ≈ 50th percentile
-                "upper": float,         # closest available ≈ 95th percentile
-                }
+                For in-sample: {"model": "XGBoostForecast", "date": "...", "lower": None, "median": actual, "upper": None}.
+                For future:    {"model": "XGBoostForecast", "date": "...", "lower": q05, "median": q50, "upper": q95, "trajectory": [...]}.
         """
         if not self.models:
             raise RuntimeError("Model not trained. Train before predicting.")
 
+        # Recreate engineered matrices exactly as used in training (keeps column order stable)
         df_full, _, _, feature_columns = self._prepare_training_data(df)
         self.feature_columns = feature_columns
+
+        # Work on a copy to avoid accidental mutation of the prepared frame
         df_history = df_full.copy()
 
+        # Boundary dates - last observed date in the CSV and the requested target date
         last_known = pd.to_datetime(df_history[DATE_COLUMN].max())
         target_dt = pd.to_datetime(target_date)
 
         if target_dt <= last_known:
+            # In sample path - select the exact date if present, otherwise the closest previous row
             row = df_history.loc[df_history[DATE_COLUMN] == target_dt]
             if row.empty:
                 row = df_history.loc[df_history[DATE_COLUMN] <= target_dt].tail(1)
             if row.empty:
                 raise ValueError(f"No data available on or before {target_dt.date()} for prediction.")
 
+            # Report the actual observed value without intervals
             actual = float(row[TARGET_COLUMN].iloc[0])
-            return {
-                "model": "XGBoostForecast",
-                "date": target_dt.strftime("%Y-%m-%d"),
-                "lower": None,
-                "median": actual,   # actual observed value
-                "upper": None,
-            }
+            return {"model": "XGBoostForecast",
+                    "date": target_dt.strftime("%Y-%m-%d"),
+                    "lower": None,
+                    "median": actual,   # actual observed value
+                    "upper": None}
 
-        # Future: recursive daily forecasting
+        # Future dates - recursive forecasting day to day
         series = df_history[TARGET_COLUMN].tolist()
+
+        # Compute the largest lag to know how many previous values are required
         max_lag = max(self.lags) if self.lags else 1
         buffer = series[-max_lag:] if len(series) >= max_lag else [series[-1]] * max_lag
 
+        # Rolling window seed - most recent valuess
         recent = None
         if self.rolling_window:
             window = int(self.rolling_window)
             recent = series[-window:] if len(series) >= window else series[-len(series):]
 
+        # Keep the last known row to carry forward static exogenous features if needed
         last_known_row = df_history[self.feature_columns].iloc[-1]
 
+        # Walk forward 1 day at a time until the requested target date is hit
         current = last_known + timedelta(days = 1)
         final = None
-        trajectory: list[dict] = []
+        trajectory: list[dict] = []     # collect all daily forecasts for downstream plotting
 
         while current <= target_dt:
+            # Build a single engineered row for the future date using lag/rolling buffers
             row = self._feature_row_for_date(current, last_known_row, buffer, recent)
 
+            # Predict with each quantile specific booster
             predict_matrix = xgb.DMatrix(row.to_numpy())
             predictions = {quantile: float(self.models[quantile].predict(predict_matrix)[0]) for quantile in self.quantiles}
 
+            # Choose the available quantiles closest to 5%/50%/95% 
             q05 = self._closest_quantile(self.quantiles, 0.05)
             q50 = self._closest_quantile(self.quantiles, 0.50)
             q95 = self._closest_quantile(self.quantiles, 0.95)
 
+            # Feed the median back into lag/rolling buffers to step time forward
             median_value = predictions[q50]
             buffer = (buffer + [median_value])[-max_lag:]
             if self.rolling_window:
                 recent = (recent + [median_value])[-int(self.rolling_window):] if recent else [median_value]
 
-            day_result = {
-                "model": "XGBoostForecast",
-                "date": current.strftime("%Y-%m-%d"),
-                "lower": predictions.get(q05, np.nan),
-                "median": median_value,
-                "upper": predictions.get(q95, np.nan),
-            }
+            # Assemble the daily result for this forecast date
+            day_result = {"model": "XGBoostForecast",
+                          "date": current.strftime("%Y-%m-%d"),
+                          "lower": predictions.get(q05, np.nan),
+                          "median": median_value,
+                          "upper": predictions.get(q95, np.nan)}
+            
             trajectory.append(day_result)
-            final = day_result
+            
+            final = day_result                  # remember the latest step
+            current += timedelta(days = 1)      # next day
 
-            current += timedelta(days = 1)
-
-        # Return last day plus the full path
+        # Return the last day's forecast (target_dt) and include the full future trajectory
         final_with_path = dict(final)
         final_with_path["trajectory"] = trajectory
         return final_with_path

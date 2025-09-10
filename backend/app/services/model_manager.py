@@ -32,8 +32,7 @@ from ..models.xgb_model import XGBoostForecastModel
 # Required config keys per model
 REQUIRED_CONFIG_KEYS = {"qrf": ["n_estimators", "quantiles", "lags", "rolling_window"],
                         "xgb": ["n_estimators", "max_depth", "learning_rate", "subsample",
-                        "colsample_bytree", "quantiles", "lags", "rolling_window", "seed"],
-                    }
+                                "colsample_bytree", "quantiles", "lags", "rolling_window", "seed"]}
 
 
 class ModelManager:

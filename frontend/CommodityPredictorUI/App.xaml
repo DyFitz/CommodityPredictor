@@ -1,7 +1,8 @@
 ﻿<!--
-    App.xaml
+    Application manifest for the WPF app.
+	
     Application resources and startup configuration.
-	Start up uri moved to Views/AnalysisView
+	Start up uri moved to Views/AnalysisView.
     No global resources are required.
 -->
 <Application x:Class="CommodityPredictorUI.App"

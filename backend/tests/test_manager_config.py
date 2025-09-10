@@ -15,15 +15,15 @@ from app.services.model_manager import ModelManager
 def test_config_missing_key_raises(tmp_path: Path):
     # Write a minimal models.json missing a required key for xgb (e.g., 'n_estimators')
     invalid_config = {"xgb": {
-            "lags": [1],
-            "rolling_window": 3,
-            # "n_estimators": 300,  (required — intentionally omitted)
-            "max_depth": 6,
-            "learning_rate": 0.1,
-            "subsample": 0.8,
-            "colsample_bytree": 0.8,
-            "seed": 42,
-            "quantiles": [0.05, 0.5, 0.95]
+                      "lags": [1],
+                      "rolling_window": 3,
+                      # "n_estimators": 300,  (required and intentionally omitted)
+                      "max_depth": 6,
+                      "learning_rate": 0.1,
+                      "subsample": 0.8,
+                      "colsample_bytree": 0.8,
+                      "seed": 42,
+                      "quantiles": [0.05, 0.5, 0.95]
         }
     }
 

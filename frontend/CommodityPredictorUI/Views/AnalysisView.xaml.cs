@@ -1,14 +1,10 @@
 /*
- * The code necessary for the Analysis window. This file wires the view to its
- * view model. For MVVM, it is important to keep UI logic out of the code behind this.
- * Each Window/UserControl needs a file to call InitializeComponent() and assign the
- * DataContext - which is handled here.
- * 
- * Creating the view model directly, e.g., new AnalysisVM(), is for simplicity. Later
- * when dependencies are added for a view model factory this will be replaced.
- * 
-*/
-
+ * Code for the Analysis window. Wires the generated XAML UI to its ViewModel.
+ *
+ *  - Calls InitializeComponent() to build the visual tree from AnalysisView.xaml.
+ *  - Sets DataContext = new AnalysisViewModel() so XAML bindings have a source.
+ *  - Keeps UI logic out of code - prefers bindings and commands in the ViewModel.
+ */
 using System.Windows;
 using CommodityPredictorUI.ViewModels;
 
@@ -24,7 +20,7 @@ namespace CommodityPredictorUI.Views
 
             // Set the DataContext to an instance of the ViewModel.
             // This keeps XAML bindings simple and avoids static resources.
-            this.DataContext = new AnalysisVM();
+            this.DataContext = new AnalysisViewModel();
         }
     }
 }

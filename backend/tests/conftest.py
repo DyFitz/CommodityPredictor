@@ -9,16 +9,18 @@ Shared pytest fixtures and helpers for API tests.
   from conftest.py directly.
 """
 from __future__ import annotations
-from pathlib import Path
-from typing import Iterable, Tuple, Callable
-import io
-import sys
 
 import pytest
-from fastapi.testclient import TestClient
-
+import io
 import sys
 import os
+import pandas as pd
+import numpy as np
+from datetime import date, timedelta
+from typing import Iterable
+from pathlib import Path
+
+from fastapi.testclient import TestClient
 
 # Enable reduced model sizes during tests - used in ModelManager
 os.environ.setdefault("TEST_MODE", "1")
@@ -45,31 +47,33 @@ def client() -> TestClient:
 @pytest.fixture(scope = "module")
 def tiny_csv_bytes() -> bytes:
     """
-    Minimal dataset with all expected columns for model training.
-    Covers 10 days of data with trivial increasing values.
+    Synthetic dataset long enough for large lags/rolling in models.json.
     """
-    csv_text = """date,spot_price,acreage,yield,soil_moisture,wti_oil
-                  2025-01-01,100,200,50,0.2,70
-                  2025-01-02,101,201,51,0.3,71
-                  2025-01-03,102,202,52,0.4,72
-                  2025-01-04,103,203,53,0.5,73
-                  2025-01-05,104,204,54,0.6,74
-                  2025-01-06,105,205,55,0.7,75
-                  2025-01-07,106,206,56,0.8,76
-                  2025-01-08,107,207,57,0.9,77
-                  2025-01-09,108,208,58,1.0,78
-                  2025-01-10,109,209,59,1.1,79
-                """
-    return csv_text.encode("utf-8")
+    end = date.today()
+    start = end - timedelta(days = 500)
+    dates = pd.date_range(start, end, freq = "D")
+
+    # simple trend + mild seasonality; keep it deterministic
+    base = np.linspace(100, 200, len(dates))
+    season = 10 * np.sin(2 * np.pi * dates.dayofyear / 365.25)
+    spot = base + season
+
+    df = pd.DataFrame({"date": dates.date,
+                       "spot_price": np.round(spot, 2),
+                       "acreage": 200 + (np.arange(len(dates)) % 50),
+                       "yield": 50 + (np.arange(len(dates)) % 30),
+                       "soil_moisture": 0.2 + 0.01 * (np.arange(len(dates)) % 50),
+                       "wti_oil": 70 + (np.arange(len(dates)) % 20)})
+    return df.to_csv(index = False).encode("utf-8")
 
 @pytest.fixture(scope = "module")
-def api_upload(client: TestClient) -> Callable[[Iterable[Tuple[str, bytes]]], any]:
+def api_upload(client: TestClient) -> callable[[Iterable[tuple[str, bytes]]], any]:
     """
     Return a callable to POST /upload with a list of (filename, bytes).
 
     Example: resp = api_upload([("tiny.csv", tiny_csv_bytes)])
     """
-    def _upload(files: Iterable[Tuple[str, bytes]]):
+    def _upload(files: Iterable[tuple[str, bytes]]):
         multipart = []
         for name, data in files:
             multipart.append(("files", (name, io.BytesIO(data), "text/csv")))
@@ -77,14 +81,14 @@ def api_upload(client: TestClient) -> Callable[[Iterable[Tuple[str, bytes]]], an
     return _upload
 
 @pytest.fixture()
-def api_train(client: TestClient) -> Callable[[str], any]:
+def api_train(client: TestClient) -> callable[[str], any]:
     """Return a callable to POST /train/{model}."""
     def _train(model: str):
         return client.post(f"/train/{model}")
     return _train
 
 @pytest.fixture()
-def api_predict(client: TestClient) -> Callable[[str, str], any]:
+def api_predict(client: TestClient) -> callable[[str, str], any]:
     """Return a callable to GET /predict/{model}/{date}."""
     def _predict(model: str, date_iso: str):
         return client.get(f"/predict/{model}/{date_iso}")

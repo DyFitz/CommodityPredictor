@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod     # to define abstract base class and abstract methods
 from pathlib import Path                # filesystem safe paths for saving/loading artifacts
-from typing import Tuple                # precise return type annotation
 import pandas as pd                     # tabular data handling (CSV to DataFrame)
 import numpy as np                      # vectorised math (sine/cosine features, arrays)
 import logging                          # logger
@@ -150,7 +149,7 @@ class BaseForecastModel(ABC):
         return df
 
     def _prepare_training_data(self, df: pd.DataFrame, target: str = "spot_price"
-                              ) -> Tuple[pd.DataFrame, np.ndarray, np.ndarray, list[str]]:
+                              ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, list[str]]:
         """
         Prepare matrices for training in a consistent way across models.
 
@@ -167,7 +166,7 @@ class BaseForecastModel(ABC):
 
         Returns:
 
-            - Tuple[pd.DataFrame, np.ndarray, np.ndarray, list[str]]
+            - tuple[pd.DataFrame, np.ndarray, np.ndarray, list[str]]
                 df_full, X (features), y (target), feature_columns
 
         """
@@ -235,3 +234,57 @@ class BaseForecastModel(ABC):
         y = df_full[TARGET_COLUMN].to_numpy()
 
         return df_full, X, y, feature_columns
+    
+    def _feature_row_for_date(self, when: pd.Timestamp, last_known_row: pd.Series,
+                              buffer: list[float], recent: list[float] | None) -> pd.DataFrame:
+        """
+        Construct a single row feature DataFrame matching self.feature_columns.
+
+        Used for recursive (future) forecasting when no true observation exists for "when".
+
+        Strategy:
+
+            - Time features: computed freshly for "when"
+            - Lag features:  derived from the rolling buffer of recent TARGET_COLUMN values
+            - Rolling mean:  computed from "recent" if rolling_window is enabled
+            - Exogenous features: copied from last_known_row as best effort
+
+        Parameters:
+
+            when : pd.Timestamp
+                Target timestamp for which to build features.
+            last_known_row : pd.Series
+                The last row of features seen at training horizon (used for persistence).
+            buffer : list[float]
+                Tail values of the target series sufficient to compute all required lags.
+            recent : list[float] | None
+                Tail values for rolling mean calculation - None if rolling is disabled.
+
+        Returns:
+
+            pd.DataFrame
+                Single-row DataFrame with columns exactly self.feature_columns.
+        """
+        # Start with the time/cyclical features for the target timestamp
+        time_features = self._create_time_features(pd.Series([when]))
+        row = time_features.copy()  # independent frame we will expand
+
+        # Fill lag_ features from the buffer (buffer[-lag] is most recent)
+        for lag in self.lags:
+            row[f"lag_{lag}"] = buffer[-lag]
+
+        # Rolling mean on the target if configured
+        if self.rolling_window:
+            row[f"roll_{self.rolling_window}"] = float(np.mean(recent)) if recent else np.nan
+
+        ## Persist exogenous features (anything not in time/lag/roll) from last_known_row
+        for column in self.feature_columns:
+            if column in row.columns:
+                continue  # already set (time/lag/roll)
+            # Copy if present - if missing or NaN, backfill with 0.0 (neutral default)
+            value = last_known_row.get(column, 0.0)
+            row[column] = float(value) if pd.notna(value) else 0.0
+
+        # Ensure column order matches training exactly
+        row = row[self.feature_columns]
+        return row

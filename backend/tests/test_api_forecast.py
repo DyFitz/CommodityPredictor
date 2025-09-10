@@ -39,7 +39,7 @@ def test_train_and_predict_future_is_monotone(api_train, api_predict, prepared_d
     assert train.saved_to.endswith(".joblib")  # artifact path returned
 
     # Predict a future date
-    target = (date.today() + timedelta(days=7)).isoformat()
+    target = (date.today() + timedelta(days = 7)).isoformat()
     predict_response = api_predict(model, target)
     assert predict_response.status_code == 200, predict_response.text
     predict = PredictionResponse(**predict_response.json())

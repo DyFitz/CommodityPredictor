@@ -1,41 +1,111 @@
 ﻿/*
- * The WPF app entry point - runs setup code when the app starts and catches unexpected
- * errors in one place. It sets ShutdownMode so the process exits when the main window
- * closes, and it hooks global exception handlers such as DispatcherUnhandledException etc.
-*/
-
-using System;
+ * WPF application entry point — centralises startup, shutdown, and global error handling.
+ *
+ *  - Attaches global exception handlers so unexpected faults show a friendly MessageBox instead of crashing silently.
+ *  - Starts the Python backend in the background and exposes a readiness Task (BackendReady) for the UI.
+ *  - Ensures the backend is stopped on app exit.
+ *
+ *  - _backendHost: manages launching and stopping the backend process.
+ *  - BackendReady: Task<bool> the rest of the app can await to know if the backend started successfully.
+ *  - Backend startup runs on a background Task. Any UI notifications (MessageBox) are sent via Dispatcher.
+ */
 using System.Windows;
+using System.Windows.Threading;
 
 namespace CommodityPredictorUI
 {
     public partial class App : Application
     {
-        // Runs once when the application starts
+        // Host that starts/stops the Python backend process
+        private static Infrastructure.BackendHost? _backendHost;
+
+        // A task that completes when the backend has either started successfully (true)
+        // or failed to start (false). ViewModels can await this to gate UI actions
+        internal static Task<bool> BackendReady { get; private set; } = Task.FromResult(false);
+
+        /// <summary>
+        /// Application startup hook. Sets up global exception handlers and kicks off backend startup.
+        /// </summary>
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
 
-            // Tell WPF to shut down the entire process when the main window closes.
-            // This avoids the app hanging around in memory.
-            ShutdownMode = ShutdownMode.OnMainWindowClose;
+            // Global exception hooks
+            this.DispatcherUnhandledException += OnDispatcherUnhandledException;
+            AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+            TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-            // Global catch for UI thread exceptions such as async
-            this.DispatcherUnhandledException += App_DispatcherUnhandledException;
+            // Start backend. Only a readiness task for the rest of the app to await (no direct process access)
+            _backendHost = new Infrastructure.BackendHost();
+            BackendReady = Task.Run(async () =>
+            {
+                try
+                {
+                    // Ensure the backend process is running and healthy
+                    await _backendHost.EnsureStartedAsync().ConfigureAwait(false);
+                    return true;
+                }
+                catch (Exception startError)
+                {
+                    // Switch to UI thread to show a user friendly error dialog
+                    Dispatcher.Invoke(() =>
+                    {
+                        MessageBox.Show($"Could not start the backend.\n\n{startError.Message}\n\n" +
+                                        "If this is a new computer, try:\n" +
+                                        "  conda env create -f backend/environment.yml -n commodity-predictor",
+                                        "Backend Error",
+                                        MessageBoxButton.OK,
+                                        MessageBoxImage.Error);
+                    });
+                    return false;
+                }
+            });
         }
 
-        // If something goes wrong in a command (such as a network error) and
-        // it was not accounted for explicitly then it still outputs an error to the console.
-        private void App_DispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+        /// <summary>
+        /// Application exit hook. Attempts to stop the backend gracefully.
+        /// </summary>
+        protected override async void OnExit(ExitEventArgs e)
         {
-            MessageBox.Show(
-                "Unexpected error: " + e.Exception.Message,
-                "Error",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            try
+            {
+                if (_backendHost is not null)
+                    await _backendHost.StopAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                // Swallow exceptions during shutdown
+            }
 
-            // Mark as handled so the process does not crash immediately
-            e.Handled = true;
+            base.OnExit(e);
+        }
+
+        /// <summary>
+        /// UI thread exceptions: show an error and mark as handled to prevent default crash dialog.
+        /// </summary>
+        private static void OnDispatcherUnhandledException(object? sender, DispatcherUnhandledExceptionEventArgs args)
+        {
+            args.Handled = true;
+            MessageBox.Show($"Unexpected error:\n\n{args.Exception.Message}", "Error");
+        }
+
+        /// <summary>
+        /// Non UI fatal exceptions (background threads, etc.). Show best effort message.
+        /// </summary>
+        private static void OnDomainUnhandledException(object? sender, UnhandledExceptionEventArgs args)
+        {
+            var ex = args.ExceptionObject as Exception;
+            var message = ex?.Message ?? args.ExceptionObject.ToString();
+            MessageBox.Show($"Fatal error:\n\n{message}", "Error");
+        }
+
+        /// <summary>
+        /// Unobserved Task exceptions (e.g., forgotten awaits). Mark observed to avoid escalation and inform the user.
+        /// </summary>
+        private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs args)
+        {
+            args.SetObserved();
+            MessageBox.Show($"Background task error:\n\n{args.Exception.Message}", "Error");
         }
     }
 }

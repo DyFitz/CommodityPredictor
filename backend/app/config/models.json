@@ -1,22 +1,22 @@
 {
     "qrf": {
-    "n_estimators": 500,
-    "max_depth": null,
-    "min_samples_split": 2,
-    "min_samples_leaf": 1,
+    "n_estimators": 1000,
+    "max_depth": 14,
+    "min_samples_split": 10,
+    "min_samples_leaf": 8,
     "n_jobs": -1,
     "random_state": 42,
     "quantiles": [0.05, 0.5, 0.95],
-    "lags": [1],             
-    "rolling_window": 3
+    "lags": [1,2,3,7,14,21,28,30,60,90,180,365],             
+    "rolling_window": 30
     },
 
     "xgb": {
-    "lags": [1],
-    "rolling_window": 3,
-    "n_estimators": 300,
-    "max_depth": 6,
-    "learning_rate": 0.1,
+    "lags": [1,2,3,7,14,21,28,30,60,90,180,365],
+    "rolling_window": 30,
+    "n_estimators": 1200,
+    "max_depth": 5,
+    "learning_rate": 0.05,
     "subsample": 0.8,
     "colsample_bytree": 0.8,
     "seed": 42,
