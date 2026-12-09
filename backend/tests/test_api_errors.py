@@ -8,7 +8,7 @@ Aims to avoid duplicating similar 4xx type error cases. These cover:
     - Predict when no trained artifact exists -> 404
 """
 from __future__ import annotations
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 
@@ -29,7 +29,7 @@ def test_train_explicit_missing_csv(tmp_path: Path, client):
     assert response.status_code == 404
     assert "not found" in response.json()["detail"].lower()
 
-def test_predict_without_trained_model(backend_root, client, prepared_dataset, tmp_path, monkeypatch):
+def test_predict_without_trained_model(backend_root, client, prepared_dataset, data_end, tmp_path, monkeypatch):
     """
     Ensure no trained artifact is discoverable, then call predict.
     Redirect the manager's models_dir to an empty temp dir so the API
@@ -50,7 +50,7 @@ def test_predict_without_trained_model(backend_root, client, prepared_dataset, t
     assert not (tmp_path / "qrf.joblib").exists()
 
     # With dataset present but no trained artifact the predict should return 404
-    target = (date.today() + timedelta(days = 3)).isoformat()
+    target = (data_end + timedelta(days = 3)).isoformat()
     response = client.get(f"/predict/qrf/{target}")
     assert response.status_code == 404
     assert "no trained" in response.json()["detail"].lower()

@@ -82,7 +82,9 @@ def _model_label(name: str) -> str:
     return name.upper()
 
 @router.get("/{model_name}/{prediction_date}")
-async def predict(model_name: str, prediction_date: Date,
+# Plain "def" (not "async def"): FastAPI runs it in a worker thread, so slow CSV parsing
+# or model training no longer blocks every other request.
+def predict(model_name: str, prediction_date: Date,
                   data_path: str | None = Query(None, description = "Optional path to dataset CSV"),
                   with_history: bool = Query(True, description = "Include observed CSV history in the response")):
     """
@@ -188,7 +190,7 @@ async def predict(model_name: str, prediction_date: Date,
             # manager/model already returns {"model", "date", "lower", "median", "upper"}
             forecast["in_sample"] = False
         except FileNotFoundError:
-            raise HTTPException(status_code = 404, detail = f"No trained {model_name} model found")
+            raise HTTPException(status_code = 404, detail = f"No trained {model_name} model found. Train it first, then predict.")
         except ValueError as ve:
             raise HTTPException(status_code = 422, detail = str(ve))
         except Exception:

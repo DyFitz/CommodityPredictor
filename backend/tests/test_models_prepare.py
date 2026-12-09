@@ -56,9 +56,10 @@ def test_prepare_training_data_shapes_and_columns():
     # the training matrix X, the target y, and the exact feature order used.
     df_full, X, y, feature_columns = model._prepare_training_data(df)
 
-    # With lags [1, 2] and rolling 3, the first 2 rows are dropped -> 8 - 2 = 6
-    assert len(df_full) == 6
-    assert X.shape[0] == 6 and y.shape[0] == 6
+    # With lags [1, 2] and a 3-row rolling mean of the previous prices (shifted by one),
+    # the first 3 rows lack a full window and are dropped -> 8 - 3 = 5
+    assert len(df_full) == 5
+    assert X.shape[0] == 5 and y.shape[0] == 5
 
     # Feature columns must include time features, exo1/2, lags, and roll_3
     assert "lag_1" in feature_columns and "lag_2" in feature_columns

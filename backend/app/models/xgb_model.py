@@ -5,8 +5,8 @@ Approach:
 
     Rather than training a single model and postprocessing residuals, this class
     trains one XGBoost model per requested quantile (e.g., 0.05, 0.50, 0.95),
-    using a custom pinball loss function so each booster directly optimises its
-    own quantile. At prediction time, each booster is queried and returns the mapping
+    using XGBoost's built-in quantile (pinball) loss, "reg:quantileerror", so each
+    booster directly optimises its own quantile. At prediction time, each booster is queried and returns the mapping
     {quantile -> prediction}, exposed as convenient lower/median/upper values.
 
 Shared feature engineering (time features, lag features, optional rolling mean)
@@ -26,7 +26,6 @@ Required keys used here (BaseForecastModel validates lags and rolling_window):
 from __future__ import annotations
 
 from pathlib import Path                    # paths for artifacts
-from datetime import timedelta              # daily recursion for future forecasts
 import joblib                               # persistence for model objects
 import numpy as np                          # vectorised math and quantiles
 import pandas as pd                         # tabular data handling
@@ -34,6 +33,7 @@ import xgboost as xgb                       # gradient boosting library
 
 # Imports the shared base class and column name constants used everywhere
 from .base_forecast_model import BaseForecastModel, DATE_COLUMN, TARGET_COLUMN
+from .calibration import calibrate_intervals    # per-horizon band calibration
 
 
 class XGBoostForecastModel(BaseForecastModel):
@@ -79,7 +79,9 @@ class XGBoostForecastModel(BaseForecastModel):
         self.n_estimators = int(config["n_estimators"])
 
         # XGBoost parameter dictionary for xgb.train
-        self.xgb_params: dict[str, float | int] = {"objective": "reg:squarederror",
+        # "reg:quantileerror" is XGBoost's built-in pinball loss. The quantile itself
+        # ("quantile_alpha") is added per booster in fit().
+        self.xgb_params: dict[str, float | int] = {"objective": "reg:quantileerror",
                                                    "max_depth": int(config["max_depth"]),
                                                    "eta": float(config["learning_rate"]),
                                                    "subsample": float(config["subsample"]),
@@ -92,34 +94,7 @@ class XGBoostForecastModel(BaseForecastModel):
         # Storage for trained boosters, one per quantile: {quantile: Booster}
         self.models: dict[float, xgb.Booster] = {}
 
-    @staticmethod
-    def _pinball_loss(quantile: float):
-        """
-        Pinball (quantile) loss objective for xgb.train.
-
-            Let residual e = (y - y_hat).
-            Gradient:
-            (1 - q)  if e < 0    # over prediction -> push predictions down
-            -q       if e >= 0   # under prediction -> push predictions up
-            Hessian:
-            1        (constant per sample)
-
-        Returns a closure objective(y_prediction, train_matrix) as expected by xgboost.
-        """
-        def objective(y_prediction: np.ndarray, train_matrix: xgb.DMatrix):
-            y_labels = train_matrix.get_label()
-            residuals = y_labels - y_prediction
-
-            # Per sample gradient from pinball loss:
-            gradient = np.where(residuals < 0.0, (1.0 - quantile), - quantile)
-
-            # Constant hessian keeps training stable and simple
-            hessian = np.ones_like(y_prediction, dtype = np.float32)
-            return gradient.astype(np.float32), hessian
-        
-        return objective
-
-    def fit(self, df: pd.DataFrame, trained_on: str):
+    def fit(self, df: pd.DataFrame, trained_on: str, calibrate: bool = True):
         """
         Fit a separate booster for each requested quantile using pinball loss.
 
@@ -130,8 +105,10 @@ class XGBoostForecastModel(BaseForecastModel):
             3) Build a DMatrix once and reuse for all quantiles
             4) For each quantile:
                 - set base_score to the q-th quantile of y (stabilises training)
-                - train with custom pinball objective at the quantile
+                - train with XGBoost's built-in quantile loss at that quantile
                 - store resulting booster in self.models[quantile]
+            5) Calibrate the forecast band on past data (see app/models/calibration.py),
+               unless calibrate is False (as for the copies trained during calibration)
         """
         # 1) Feature engineering/alignment - returns engineered frame + X/y matrices
         df_full, X, y, feature_columns = self._prepare_training_data(df)
@@ -139,7 +116,8 @@ class XGBoostForecastModel(BaseForecastModel):
         # 2) Cache metadata - column order for alignment in predict(), training provenance/date
         self.feature_columns = feature_columns      # remembers exact feature order
         self.trained_on = trained_on                # store metadata passed by the manager
-        self.last_trained_date = df[DATE_COLUMN].max().strftime("%Y-%m-%d") # last observed date
+        self.last_trained_date = df_full[DATE_COLUMN].max().strftime("%Y-%m-%d") # last observed date
+        self._record_frequency(df_full[DATE_COLUMN])  # business-day or calendar-day steps
 
         # 3) Build DMatrix (XGBoost's optimised data structure) once and then reuse
         train_matrix = xgb.DMatrix(X, label = y)
@@ -151,17 +129,24 @@ class XGBoostForecastModel(BaseForecastModel):
             # Start bias at the q-th quantile of y to stabilise early iterations
             quantile_base = float(np.quantile(y, quantile))
 
-            # Merge base parameters with quantile specific base_score
-            params_quantile = {**self.xgb_params, "base_score": quantile_base}
+            # Merge base parameters with this booster's quantile and starting value
+            params_quantile = {**self.xgb_params, "quantile_alpha": quantile, "base_score": quantile_base}
 
-            # Train a booster with the custom pinball objective at this quantile
-            booster = xgb.train(params=params_quantile,             # parameter dicttionary for this quantile
+            # Train a booster with the built-in quantile loss at this quantile
+            booster = xgb.train(params=params_quantile,             # parameter dictionary for this quantile
                                 dtrain=train_matrix,                # training data (features plus labels)
-                                num_boost_round=self.n_estimators,  # number of boosting iterations
-                                obj=self._pinball_loss(quantile))   # custom objective closure
+                                num_boost_round=self.n_estimators)  # number of boosting iterations
             
             # Store trained booster under its quantile key
             self.models[quantile] = booster
+
+        # 5) Calibrate the band so it holds the real price about 90% of the time
+        self.calibration = calibrate_intervals(self, df) if calibrate else None
+
+    def _predict_rows(self, X_matrix: np.ndarray) -> dict:
+        """Quantile predictions for many rows at once (used by calibration)."""
+        matrix = xgb.DMatrix(X_matrix)
+        return {quantile: self.models[quantile].predict(matrix) for quantile in self.quantiles}
 
     def _closest_quantile(self, quantiles: list[float], target: float) -> float:
         """
@@ -201,9 +186,10 @@ class XGBoostForecastModel(BaseForecastModel):
         if not self.models:
             raise RuntimeError("Model not trained. Train before predicting.")
 
-        # Recreate engineered matrices exactly as used in training (keeps column order stable)
+        # Recreate engineered matrices, then check they hold the same features as in training.
+        # The trained column order is kept, so the model always sees features in the right places.
         df_full, _, _, feature_columns = self._prepare_training_data(df)
-        self.feature_columns = feature_columns
+        self._check_feature_columns(feature_columns)
 
         # Work on a copy to avoid accidental mutation of the prepared frame
         df_history = df_full.copy()
@@ -228,7 +214,10 @@ class XGBoostForecastModel(BaseForecastModel):
                     "median": actual,   # actual observed value
                     "upper": None}
 
-        # Future dates - recursive forecasting day to day
+        # Refuse dates so far ahead that the step-by-step forecast would take minutes
+        self._check_horizon(last_known, target_dt)
+
+        # Future dates - recursive forecasting one step (business or calendar day) at a time
         series = df_history[TARGET_COLUMN].tolist()
 
         # Compute the largest lag to know how many previous values are required
@@ -244,10 +233,12 @@ class XGBoostForecastModel(BaseForecastModel):
         # Keep the last known row to carry forward static exogenous features if needed
         last_known_row = df_history[self.feature_columns].iloc[-1]
 
-        # Walk forward 1 day at a time until the requested target date is hit
-        current = last_known + timedelta(days = 1)
+        # Walk forward one step at a time until the requested target date is reached.
+        # With business-day data, a weekend target uses the forecast for the Friday before.
+        current = self._next_step(last_known)
         final = None
         trajectory: list[dict] = []     # collect all daily forecasts for downstream plotting
+        step = 0                        # forecast step number (1 = first forecast day)
 
         while current <= target_dt:
             # Build a single engineered row for the future date using lag/rolling buffers
@@ -262,8 +253,14 @@ class XGBoostForecastModel(BaseForecastModel):
             q50 = self._closest_quantile(self.quantiles, 0.50)
             q95 = self._closest_quantile(self.quantiles, 0.95)
 
+            # Put the three quantiles in order (they are fitted separately, so they can cross)
+            lower_value, median_value, upper_value = self._ordered_interval(predictions[q05], predictions[q50], predictions[q95])
+
+            # Replace the band with the calibrated one when available (see app/models/calibration.py)
+            step += 1
+            lower_value, upper_value = self._band(step, median_value, lower_value, upper_value)
+
             # Feed the median back into lag/rolling buffers to step time forward
-            median_value = predictions[q50]
             buffer = (buffer + [median_value])[-max_lag:]
             if self.rolling_window:
                 recent = (recent + [median_value])[-int(self.rolling_window):] if recent else [median_value]
@@ -271,17 +268,23 @@ class XGBoostForecastModel(BaseForecastModel):
             # Assemble the daily result for this forecast date
             day_result = {"model": "XGBoostForecast",
                           "date": current.strftime("%Y-%m-%d"),
-                          "lower": predictions.get(q05, np.nan),
+                          "lower": lower_value,
                           "median": median_value,
-                          "upper": predictions.get(q95, np.nan)}
+                          "upper": upper_value}
             
             trajectory.append(day_result)
             
             final = day_result                  # remember the latest step
-            current += timedelta(days = 1)      # next day
+            current = self._next_step(current)  # next business or calendar day
 
-        # Return the last day's forecast (target_dt) and include the full future trajectory
+        # Business-day data with a weekend target straight after the last trading day
+        if final is None:
+            raise ValueError(f"There is no trading day between {last_known.date()} and {target_dt.date()}. "
+                             f"Choose {self._next_step(last_known).date()} or later.")
+
+        # Return the forecast for the target date and include the full future trajectory
         final_with_path = dict(final)
+        final_with_path["date"] = target_dt.strftime("%Y-%m-%d")   # as requested, even on a weekend
         final_with_path["trajectory"] = trajectory
         return final_with_path
 

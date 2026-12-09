@@ -10,7 +10,7 @@ Response (on success):
 
     {
         "saved_files": ["<saved1.csv>", "<saved2.csv>", ...],
-        "combined": "app/data/combined_data.csv"
+        "combined": "<absolute path>/app/data/combined_data.csv"
     }
 
 Error mapping (kept consistent with other routes):
@@ -28,20 +28,23 @@ from __future__ import annotations
 # HTTPException: map Python errors to HTTP status codes/messages
 # Query: declare/validate optional query params (e.g., data_path)
 from fastapi import APIRouter, UploadFile, File, Query, HTTPException
-from pathlib import Path        # safe filesystem paths
 import logging                  # logger
 
 # Handles saving uploaded CSVs with unique names, deduplication on request, outer join on date
 from app.services.combine_csv import CombineCSV
+from app.utils.paths import data_dir    # one data folder, independent of the working directory
 
 router = APIRouter()                    # FastAPI router for this module - the apo includes it under /upload
 logger = logging.getLogger("opus_equi") # uses the project’s central logger
 
-# Single service instance to handle the target data directly
-service = CombineCSV(base_directory = Path("app/data"), combined_name = "combined_data.csv")
+def _service() -> CombineCSV:
+    """Build the upload service on the shared data folder (resolved per request)."""
+    return CombineCSV(base_directory = data_dir(), combined_name = "combined_data.csv")
 
 @router.post("")
-async def upload(files: list[UploadFile] = File(None, description = "Upload one or more CSVs."),
+# Plain "def" (not "async def"): FastAPI runs it in a worker thread, so slow CSV parsing
+# or model training no longer blocks every other request.
+def upload(files: list[UploadFile] = File(None, description = "Upload one or more CSVs."),
                  dedup: bool = Query(True, description = "Skip saving duplicates within this request.")):
     """
     Upload CSV files and combine the most recent batch into a consolidated dataset.
@@ -59,7 +62,7 @@ async def upload(files: list[UploadFile] = File(None, description = "Upload one 
         dict
             {
             "saved_files": ["<saved1.csv>", "<saved2.csv>", ...],
-            "combined": "app/data/combined_data.csv"
+            "combined": "<absolute path>/app/data/combined_data.csv"
             }
     """
     # Requires a minimum of one file
@@ -69,6 +72,7 @@ async def upload(files: list[UploadFile] = File(None, description = "Upload one 
     try:
         # Save uploads into app/data with unique names.
         # If dedup = True, byte identical files within this request are skipped.
+        service = _service()
         saved_paths = service.save_uploads(files, dedup = dedup)
 
         
@@ -77,11 +81,13 @@ async def upload(files: list[UploadFile] = File(None, description = "Upload one 
 
         # Return a small, JSON serialisable summary
         return {"saved_files": [path.name for path in saved_paths], # just filenames for brevity
-                "combined": str(combined_path)}                     # absolute/relative path string
+                "combined": str(combined_path),                     # absolute path string
+                "warnings": service.warnings}                       # e.g., repeated dates resolved
     
     except ValueError as ve:
-        # Semantic validation issues (e.g., a CSV missing the required date column)
-        logger.exception("Validation error during upload/combine.")
+        # Semantic validation issues (e.g., a CSV missing the required date column).
+        # Expected user errors are logged in one line, without a stack trace.
+        logger.warning(f"Upload rejected: {ve}")
         raise HTTPException(status_code = 422, detail = str(ve))
     
     except FileNotFoundError as fnf:

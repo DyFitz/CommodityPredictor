@@ -14,6 +14,8 @@ import pytest
 import io
 import sys
 import os
+import shutil
+import tempfile
 import pandas as pd
 import numpy as np
 from datetime import date, timedelta
@@ -25,6 +27,16 @@ from fastapi.testclient import TestClient
 # Enable reduced model sizes during tests - used in ModelManager
 os.environ.setdefault("TEST_MODE", "1")
 
+# Send every file the tests write (uploads, combined CSVs, trained models) to a
+# throwaway folder, so a test run never touches the real app/data or app/models.
+# Must be set before the app is imported, because the model manager reads it then.
+_TEST_ROOT = Path(tempfile.mkdtemp(prefix = "commodity_predictor_tests_"))
+os.environ["COMMODITY_PREDICTOR_DATA_DIR"] = str(_TEST_ROOT / "data")
+os.environ["COMMODITY_PREDICTOR_MODELS_DIR"] = str(_TEST_ROOT / "models")
+
+# Fixed last date for the synthetic dataset, so results never depend on today's date
+DATA_END = date(2025, 6, 30)
+
 # Make backend root importable
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
@@ -33,6 +45,15 @@ if str(BACKEND_ROOT) not in sys.path:
 # Import the FastAPI app (runs inside memory via TestClient)
 from app.app import app
 
+
+def pytest_sessionfinish(session, exitstatus):
+    """Delete the throwaway folder once the whole test run has finished."""
+    shutil.rmtree(_TEST_ROOT, ignore_errors = True)
+
+@pytest.fixture(scope = "session")
+def data_end() -> date:
+    """Last date in the synthetic dataset; tests build future dates from it."""
+    return DATA_END
 
 @pytest.fixture(scope = "session")
 def backend_root() -> Path:
@@ -49,13 +70,13 @@ def tiny_csv_bytes() -> bytes:
     """
     Synthetic dataset long enough for large lags/rolling in models.json.
     """
-    end = date.today()
+    end = DATA_END
     start = end - timedelta(days = 500)
     dates = pd.date_range(start, end, freq = "D")
 
     # simple trend + mild seasonality; keep it deterministic
     base = np.linspace(100, 200, len(dates))
-    season = 10 * np.sin(2 * np.pi * dates.dayofyear / 365.25)
+    season = 10 * np.sin(2 * np.pi * dates.day_of_year / 365.25)
     spot = base + season
 
     df = pd.DataFrame({"date": dates.date,

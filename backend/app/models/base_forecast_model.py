@@ -33,6 +33,10 @@ logger = logging.getLogger("opus_equi")  # uses the project’s central logger
 DATE_COLUMN = "date"            # required date column used for sorting and time features
 TARGET_COLUMN = "spot_price"    # default target variable name used by models
 
+# Longest forecast allowed beyond the last observed date. Forecasts step one row at a time,
+# so a far-off date would run thousands of model calls and freeze the backend.
+MAX_HORIZON_DAYS = 366
+
 
 class BaseForecastModel(ABC):
     """
@@ -71,6 +75,13 @@ class BaseForecastModel(ABC):
         self.feature_columns: list[str] = []
         self.last_trained_date: str | None = None
 
+        # True when the training data has no weekend rows, so forecasts step by business day
+        self.business_days: bool = False
+
+        # Per-horizon band offsets measured on past data (see app/models/calibration.py).
+        # None means the model's own quantiles are used for the band.
+        self.calibration: dict | None = None
+
     # Abstract interface — concrete models must implement these methods
     @abstractmethod
     def fit(self, df: pd.DataFrame, trained_on: str) -> None: 
@@ -91,6 +102,83 @@ class BaseForecastModel(ABC):
     def load(self, path: Path) -> None: 
         """Load a previously trained model artifact from joblib."""
         ...
+
+    # Shared helpers for fitting and forecasting
+    def _predict_rows(self, X_matrix: np.ndarray) -> dict:
+        """Predict every configured quantile for each row: {quantile: array of shape (n_rows,)}."""
+        raise NotImplementedError
+
+    @staticmethod
+    def _three_quantiles(predictions: dict) -> tuple:
+        """Pick the predictions closest to the 5%, 50% and 95% quantiles from {quantile: values}."""
+        keys = list(predictions)
+        pick = lambda target: predictions[min(keys, key = lambda q: abs(float(q) - target))]
+        return pick(0.05), pick(0.5), pick(0.95)
+
+    def _band(self, step: int, median: float, lower: float, upper: float) -> tuple[float, float]:
+        """
+        Final band for forecast step "step" (1 = first forecast day): the calibrated band when
+        calibration is available, otherwise the model's own 5% and 95% quantiles.
+        """
+        calibration = getattr(self, "calibration", None)   # getattr: models saved before calibration existed
+        if not calibration:
+            return lower, upper
+        from .calibration import calibrated_band
+        return calibrated_band(calibration, step, median)
+
+    def _record_frequency(self, dates: pd.Series) -> None:
+        """
+        Remember whether the training data is business-day or calendar-day data.
+
+        Lags count rows, so forecasts must step the way the data does: one business day
+        for weekday-only data (e.g., exchange prices), one calendar day otherwise.
+        """
+        dates = pd.to_datetime(dates, errors = "coerce").dropna()
+        self.business_days = bool(len(dates)) and not (dates.dt.day_of_week >= 5).any()
+
+    def _next_step(self, when: pd.Timestamp) -> pd.Timestamp:
+        """Return the next forecast date after "when", following the training data's frequency."""
+        if getattr(self, "business_days", False):   # getattr: models saved before this field existed
+            return when + pd.offsets.BDay(1)
+        return when + pd.Timedelta(days = 1)
+
+    @staticmethod
+    def _check_horizon(last_known: pd.Timestamp, target: pd.Timestamp) -> None:
+        """Refuse target dates too far beyond the data (see MAX_HORIZON_DAYS)."""
+        if (target - last_known).days > MAX_HORIZON_DAYS:
+            limit = (last_known + pd.Timedelta(days = MAX_HORIZON_DAYS)).strftime("%Y-%m-%d")
+            raise ValueError(f"Target date {target.date()} is too far ahead. The data ends on {last_known.date()}, "
+                             f"so the latest date that can be forecast is {limit}.")
+
+    def _check_feature_columns(self, feature_columns: list[str]) -> None:
+        """
+        Make sure the data has exactly the features the model was trained on.
+
+        The trained column order is kept (rows are built in that order), so a different
+        column order in the CSV is fine. Missing or extra columns are an error, because the
+        model would otherwise be fed values in the wrong places.
+        """
+        missing = [column for column in self.feature_columns if column not in feature_columns]
+        extra = [column for column in feature_columns if column not in self.feature_columns]
+        if missing or extra:
+            raise ValueError("The dataset's columns differ from the ones this model was trained on "
+                             f"(missing: {missing or 'none'}; new: {extra or 'none'}). "
+                             "Retrain the model on the current dataset.")
+
+    @staticmethod
+    def _ordered_interval(lower: float, median: float, upper: float) -> tuple[float, float, float]:
+        """
+        Return (lower, median, upper) sorted so lower <= median <= upper.
+
+        Separately fitted quantiles can occasionally cross. A missing quantile is an error
+        rather than a silent NaN in the response.
+        """
+        values = [lower, median, upper]
+        if any(value is None or not np.isfinite(value) for value in values):
+            raise ValueError("The model did not return all three quantiles (5%, 50%, 95%). "
+                             "Check that models.json lists quantiles 0.05, 0.5 and 0.95.")
+        low, mid, high = sorted(float(value) for value in values)
+        return low, mid, high
 
     # Shared feature engineering helpers
     def _create_time_features(self, dates: pd.Series) -> pd.DataFrame:
@@ -115,8 +203,8 @@ class BaseForecastModel(ABC):
 
         # Calendar encodings
         date["date_ordinal"] = dates.map(lambda day: day.toordinal())   # absolute day count
-        date["day_of_year"] = dates.dt.dayofyear                        # 1... 365/366
-        date["day_of_week"] = dates.dt.dayofweek                        # 0... 6 (Monday = 0)
+        date["day_of_year"] = dates.dt.day_of_year                      # 1... 365/366
+        date["day_of_week"] = dates.dt.day_of_week                      # 0... 6 (Monday = 0)
 
         # Cyclical encodings capture periodicity without discontinuity at year/week boundaries
         date["doy_sin"] = np.sin(2 * np.pi * date["day_of_year"] / 365.25)
@@ -144,7 +232,10 @@ class BaseForecastModel(ABC):
             df[f"lag_{lag}"] = df[TARGET_COLUMN].shift(lag)    # shift target by "lag" rows
 
         if self.rolling_window:
-            df[f"roll_{self.rolling_window}"] = (df[TARGET_COLUMN].rolling(self.rolling_window).mean())
+            # shift(1): the mean of the previous "window" prices, excluding the price being
+            # predicted. Without the shift the feature contained the answer during training,
+            # while forecasts (which cannot know it) built it from earlier prices only.
+            df[f"roll_{self.rolling_window}"] = df[TARGET_COLUMN].shift(1).rolling(self.rolling_window).mean()
 
         return df
 

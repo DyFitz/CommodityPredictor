@@ -1,0 +1,19 @@
+# Same dependencies as environment.yml, for people who use pip instead of Conda.
+# The desktop app still starts the backend through Conda; this file is for running
+# the backend or its tests by hand:
+#   python -m venv .venv
+#   .venv\Scripts\activate          (Windows)   or   source .venv/bin/activate
+#   pip install -r requirements.txt
+#   python -m pytest
+pandas>=3.1,<4
+numpy>=2.5,<3
+scikit-learn>=1.9,<2
+quantile-forest>=1.5,<2
+xgboost>=3.4,<4
+joblib>=1.6,<2
+fastapi>=0.165,<1
+uvicorn>=0.55,<1
+pydantic>=2.14,<3
+python-multipart>=0.0.34
+httpx>=0.29,<1
+pytest>=9.2,<10

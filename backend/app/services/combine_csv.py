@@ -31,6 +31,7 @@ from fastapi import UploadFile          # FastAPI's streamed file abstraction fo
 import pandas as pd                     # Pandas for dataframes
 import uuid                             # short random IDs for unique filenames
 import hashlib                          # SHA256 used to deduplicate files by content
+import re                               # strip the saved-file suffix from names in messages
 from functools import reduce            # chaining merges when combining many frames
 import logging                          # logger
 
@@ -67,6 +68,9 @@ class CombineCSV:
 
         # Tracks the exact files written by the most recent save_uploads() call.
         self._last_saved_paths: list[Path] = []
+
+        # Plain-English notes from the last combine() (e.g., repeated dates that were resolved)
+        self.warnings: list[str] = []
 
     def save_uploads(self, files: list[UploadFile], dedup: bool = True) -> list[Path]:
         """
@@ -159,10 +163,22 @@ class CombineCSV:
         # Track non date column names already used as to suffix collisions
         existing_columns: set[str] = set()
 
+        self.warnings = []
+
         # Load and sanitise each CSV in the batch
         for file_index, csv_path in enumerate(csv_paths):
             # 1) Read CSV - ensure DATE_COLUMN exists and is parsed as datetime
             df = self._load_csv_with_validation(csv_path)
+
+            # 1b) One row per date. Repeated dates would multiply rows in the outer join,
+            #     so keep the last row for each date (the latest entry in the file wins)
+            repeated = int(df[DATE_COLUMN].duplicated().sum())
+            if repeated:
+                df = df.drop_duplicates(subset = [DATE_COLUMN], keep = "last")
+                note = (f"{self._display_name(csv_path)}: {repeated} repeated date(s) found; "
+                        "kept the last row for each date.")
+                self.warnings.append(note)
+                logger.warning(note)
             # 2) Ensure non date column names are unique across files in this batch
             df = self._disambiguate_non_date_columns(df, file_index, existing_columns)
             # 3) Store
@@ -193,6 +209,11 @@ class CombineCSV:
 
         return self.combined_path
 
+    @staticmethod
+    def _display_name(path: Path) -> str:
+        """The name the user uploaded, without the "_<8 hex>" suffix added when saving."""
+        return re.sub(r"_[0-9a-f]{8}(?=\.[^.]*$|$)", "", path.name)
+
     def _load_csv_with_validation(self, path: Path) -> pd.DataFrame:
         """
         Read a CSV from disk and validate that it contains a DATE_COLUMN
@@ -200,6 +221,7 @@ class CombineCSV:
             - Reads the file into a DataFrame.
             - Ensures DATE_COLUMN exists - raises ValueError otherwise.
             - Coerces DATE_COLUMN to datetime dtype for reliable downstream operations.
+            - Reports the file, row and value of the first date that cannot be read.
         """
         try:
             df = pd.read_csv(path)  # may raise parse/IO errors
@@ -211,9 +233,20 @@ class CombineCSV:
         if DATE_COLUMN not in df.columns:
             raise ValueError(f"File {path.name} missing required '{DATE_COLUMN}' column.")
 
-        # Normalise the date type early - downstream merges/sorts rely on datetime
-        df[DATE_COLUMN] = pd.to_datetime(df[DATE_COLUMN])
-        return df
+        # Normalise the date type early - downstream merges/sorts rely on datetime.
+        # Unreadable dates become NaT so the first one can be reported precisely.
+        raw_dates = df[DATE_COLUMN]
+        parsed = pd.to_datetime(raw_dates, errors = "coerce")
+        bad = parsed.isna() & raw_dates.notna() & (raw_dates.astype(str).str.strip() != "")
+        if bad.any():
+            first = int(bad.idxmax())
+            raise ValueError(f"File {self._display_name(path)}, row {first + 2} (counting the header as row 1), "
+                             f"column '{DATE_COLUMN}': cannot read '{raw_dates.iloc[first]}' as a date. "
+                             f"{int(bad.sum())} row(s) affected. Use a format such as 2025-06-30.")
+
+        # Rows with an empty date cannot be placed on the timeline, so they are dropped
+        df[DATE_COLUMN] = parsed
+        return df.dropna(subset = [DATE_COLUMN])
 
     def _disambiguate_non_date_columns(self, df: pd.DataFrame, file_index: int, existing: set[str]) -> pd.DataFrame:
         """

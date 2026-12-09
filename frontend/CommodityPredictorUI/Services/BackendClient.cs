@@ -7,17 +7,18 @@
  *
  *  - Uses a single static HttpClient with:
  *      - BaseAddress = http://127.0.0.1:8000 (matches BackendHost launch settings)
- *      - Timeout = Infinite (per call methods handle time budgets)
+ *      - Timeout = 5 minutes (long enough for training, short enough that a stalled backend is noticed)
  *  - SendAsync wrapper centralises:
- *      - EnsureSuccessStatusCode()
+ *      - Turning error responses into exceptions that carry the backend's own "detail" message
  *      - Mapping TaskCanceledException (without external cancellation) -> TimeoutException
  *      - Mapping HttpRequestException -> InvalidOperationException with a helpful message
- *  - PredictAsync: if parsing fails, it returns an empty PredictionDto so the UI
- *    stays responsive instead of crashing.
+ *  - PredictAsync: if parsing fails, it throws with a readable message instead of
+ *    silently returning an empty chart.
  */
 using CommodityPredictorUI.Models;
 using System.IO;
 using System.Net.Http;
+using System.Text.Json;
 
 
 namespace CommodityPredictorUI.Services
@@ -56,7 +57,8 @@ namespace CommodityPredictorUI.Services
         private static readonly HttpClient _httpClient = new HttpClient
         {
             BaseAddress = new Uri("http://127.0.0.1:8000"),
-            Timeout = Timeout.InfiniteTimeSpan  // rely on per call CancellationToken/external timeouts
+            // Long enough for training on a large dataset, but a stalled backend no longer hangs the app forever
+            Timeout = TimeSpan.FromMinutes(5)
         };
 
         public BackendClient() { }
@@ -69,10 +71,16 @@ namespace CommodityPredictorUI.Services
         {
             if (filePaths is null) throw new ArgumentNullException(nameof(filePaths));
 
+            // Say which files are missing instead of silently uploading the rest
+            var paths = filePaths.ToList();
+            var missing = paths.Where(path => !File.Exists(path)).ToList();
+            if (missing.Count > 0)
+                throw new FileNotFoundException("File not found: " + string.Join(", ", missing.Select(Path.GetFileName)));
+
             using var form = new MultipartFormDataContent();
 
-            // Only include files that actually exist - each is streamed from local storage
-            foreach (var path in filePaths.Where(File.Exists))
+            // Each file is streamed from local storage
+            foreach (var path in paths)
             {
                 var fileName = Path.GetFileName(path);
                 var stream = File.OpenRead(path);   // StreamContent will dispose the stream when the form is disposed
@@ -102,7 +110,7 @@ namespace CommodityPredictorUI.Services
 
         /// <summary>
         /// GET /predict/{modelName}/{isoDate} and parse into a PredictionDto.
-        /// If the payload cannot be parsed, returns an empty dto instead of throwing.
+        /// Throws with a readable message if the payload cannot be parsed.
         /// </summary>
         public async Task<PredictionDto> PredictAsync(string modelName, string isoDate, CancellationToken ct = default)
         {
@@ -120,24 +128,25 @@ namespace CommodityPredictorUI.Services
                 // Convert backend JSON to UI friendly DTO (history + forecast collections)
                 return PredictionParser.Parse(raw);
             }
-            catch
+            catch (Exception ex)
             {
-                // Corrupt or unexpected payload - return empty instead of crashing the UI
-                return new PredictionDto(Array.Empty<History>(), Array.Empty<Forecast>());
+                // Corrupt or unexpected payload - report it rather than showing an empty chart
+                throw new InvalidOperationException("The backend's forecast could not be read.", ex);
             }
         }
 
         /// <summary>
         /// Executes the provided HTTP operation, ensuring a successful status code and mapping
         /// common network/timeouts to more descriptive exceptions for the UI layer.
+        /// An error response from the backend is turned into an exception carrying the
+        /// backend's own explanation (FastAPI's "detail" field), so the user sees what went wrong.
         /// </summary>
         private static async Task<HttpResponseMessage> SendAsync(Func<Task<HttpResponseMessage>> op)
         {
+            HttpResponseMessage response;
             try
             {
-                var response = await op().ConfigureAwait(false);
-                response.EnsureSuccessStatusCode(); // throws on 400s/500s exceptions
-                return response;
+                response = await op().ConfigureAwait(false);
             }
             catch (TaskCanceledException ex) when (!ex.CancellationToken.IsCancellationRequested)
             {
@@ -146,8 +155,46 @@ namespace CommodityPredictorUI.Services
             }
             catch (HttpRequestException ex)
             {
-                // Surface a clearer message for connectivity/DNS/refused connection issues
+                // Only genuine connection failures reach here - error responses are handled below
                 throw new InvalidOperationException("Cannot reach the backend. Is it running?", ex);
+            }
+
+            if (response.IsSuccessStatusCode) return response;
+
+            // The backend answered with an error: read its explanation, then report it
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var status = (int)response.StatusCode;
+            response.Dispose();
+            throw new InvalidOperationException(ErrorDetail(body) ?? $"The backend returned an error (HTTP {status}).");
+        }
+
+        /// <summary>
+        /// Extracts FastAPI's "detail" from an error body. It is either a string, or a list of
+        /// validation errors that each carry a "msg". Returns null if there is nothing readable.
+        /// </summary>
+        private static string? ErrorDetail(string body)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (!doc.RootElement.TryGetProperty("detail", out var detail)) return null;
+
+                if (detail.ValueKind == JsonValueKind.String) return detail.GetString();
+
+                if (detail.ValueKind == JsonValueKind.Array)
+                {
+                    var messages = detail.EnumerateArray()
+                        .Select(item => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("msg", out var msg)
+                                        ? msg.GetString() : item.ToString())
+                        .Where(text => !string.IsNullOrWhiteSpace(text));
+                    var joined = string.Join("; ", messages);
+                    return joined.Length > 0 ? joined : null;
+                }
+                return detail.ToString();
+            }
+            catch (JsonException)
+            {
+                return null;
             }
         }
     }

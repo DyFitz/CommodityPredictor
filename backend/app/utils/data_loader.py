@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path    # safe filesystem paths
 import pandas as pd         # used only to read CSVs into DataFrames
 
+from app.utils.paths import APP_DIR, data_dir
+
 
 class DataLoader:
     """
@@ -29,11 +31,12 @@ class DataLoader:
     def __init__(self, app_directory: Path | None = None, data_subdirectory: str = "data",
                  combined_name: str = "combined_data.csv") -> None:
         
-        # If caller didn't provide app_dir, infer it from the root
-        self.app_dir = app_directory or Path(__file__).resolve().parents[1]
+        # If caller didn't provide app_dir, use the shared data folder from app.utils.paths,
+        # which is the same folder the upload route writes to
+        self.app_dir = app_directory or APP_DIR
 
         # Set the data directory (e.g., /backend/app/data) and make sure it exists
-        self.data_dir = self.app_dir / data_subdirectory
+        self.data_dir = self.app_dir / data_subdirectory if app_directory else data_dir()
         self.data_dir.mkdir(parents = True, exist_ok = True)    # safe if already exists
 
         # Remember the latest combined filename and absolute path

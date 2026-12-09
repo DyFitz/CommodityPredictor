@@ -28,6 +28,7 @@ import pandas as pd         # DataFrames
 
 from ..models.qrf_model import QRFModel
 from ..models.xgb_model import XGBoostForecastModel
+from ..utils.paths import models_dir
 
 # Required config keys per model
 REQUIRED_CONFIG_KEYS = {"qrf": ["n_estimators", "quantiles", "lags", "rolling_window"],
@@ -56,7 +57,8 @@ class ModelManager:
         self.app_dir = app_dir or Path(__file__).resolve().parents[1]
 
         # Where trained artifacts live, e.g., "/backend/app/models"
-        self.models_dir = self.app_dir / "models"
+        # (the default can be moved with COMMODITY_PREDICTOR_MODELS_DIR - see app.utils.paths)
+        self.models_dir = self.app_dir / "models" if app_dir else models_dir()
 
         # Where hyperparameters live, e.g., "/backend/app/config/models.json"
         self.config_path = self.app_dir / "config" / "models.json"

@@ -1,10 +1,10 @@
-/*
+ï»¿/*
  * Minimal base class for MVVM view models that raises change notifications.
  *
  *  - Implements INotifyPropertyChanged so WPF data bindings refresh when properties change.
  *  - Provides two helpers commonly used in property setters:
- *      - NotifyPropertyChanged(name) — explicitly raise the PropertyChanged event.
- *      - SetProperty(ref field, value, name) — assign + notify only when a value actually changed.
+ *      - NotifyPropertyChanged(name) â€” explicitly raise the PropertyChanged event.
+ *      - SetProperty(ref field, value, name) â€” assign + notify only when a value actually changed.
  *
  *  - Avoids duplicating boilerplate in every ViewModel and reduces bugs from forgetting to
  *    raise PropertyChanged or raising it unnecessarily.
@@ -28,7 +28,7 @@ namespace CommodityPredictorUI.Framework
 
         /// <summary>
         /// Raise the PropertyChanged event for the given property.
-        /// The default value provided by CallerMemberName is the caller’s member name,
+        /// The default value provided by CallerMemberName is the callerâ€™s member name,
         /// which avoids fragile string literals in property setters.
         /// </summary>
         /// <param name = "propertyName"> Name of the property that changed. </param>

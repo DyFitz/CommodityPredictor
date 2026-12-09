@@ -1,4 +1,4 @@
-/*
+﻿/*
  * ViewModel backing the analysis screen. Coordinates backend calls and chart updates.
  *
  *  - Exposes bindable state for the UI (status text, busy flags, selected model/date).
@@ -140,7 +140,7 @@ namespace CommodityPredictorUI.ViewModels
         /// </summary>
         private async Task DoBackendAsync()
         {
-            Status = "Starting backend�";
+            Status = "Starting backend…";
             var ok = await App.BackendReady;
             IsBackendReady = ok;
             Status = ok ? "Backend ready." : "Backend failed to start.";
@@ -176,7 +176,7 @@ namespace CommodityPredictorUI.ViewModels
             }
             catch (Exception ex)
             {
-                Status = "Upload error.";
+                Status = "Upload error: " + ex.Message;   // show the backend's explanation
                 System.Diagnostics.Debug.WriteLine("[Upload] " + ex);
             }
             finally { IsBusy = false; }
@@ -190,7 +190,7 @@ namespace CommodityPredictorUI.ViewModels
             try
             {
                 IsBusy = true;
-                Status = "Training model: " + ModelName + ".";
+                Status = "Training model: " + ModelName + " (including interval calibration - this can take a couple of minutes).";
 
                 await _api.TrainAsync(ModelName);
 
@@ -198,7 +198,7 @@ namespace CommodityPredictorUI.ViewModels
             }
             catch (Exception ex)
             {
-                Status = "Training error.";
+                Status = "Training error: " + ex.Message;   // show the backend's explanation
                 System.Diagnostics.Debug.WriteLine("[Train] " + ex);
             }
             finally { IsBusy = false; }
@@ -231,7 +231,7 @@ namespace CommodityPredictorUI.ViewModels
             }
             catch (Exception ex)
             {
-                Status = "Prediction error.";
+                Status = "Prediction error: " + ex.Message;   // show the backend's explanation
                 System.Diagnostics.Debug.WriteLine("[Predict] " + ex);
             }
             finally { IsBusy = false; }

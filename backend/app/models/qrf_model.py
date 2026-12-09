@@ -1,11 +1,16 @@
 """
 Quantile Random Forest forecaster with empirical prediction intervals.
 
-This class adapts scikit-learn's RandomForestRegressor (as scikit.garden is depreciated) 
-to approximate (QRF) behaviour by:
-    - tTraining a single random forest on the prepared feature set;
-    - Taking the distribution of each tree's prediction per sample;
-    - Computing empirical quantiles (e.g., 5%, 50%, 95%) from that distribution.
+Uses RandomForestQuantileRegressor from the quantile-forest package, a maintained
+scikit-learn compatible implementation of Meinshausen's quantile regression forest
+(scikit-garden, the older option, is no longer maintained). It:
+    - Trains a single random forest on the prepared feature set;
+    - Keeps every training target value that reaches each leaf;
+    - Reads quantiles (e.g., 5%, 50%, 95%) from the weighted distribution of those values.
+
+(The submitted version took quantiles across the trees' mean predictions instead. That
+spread shows how much the trees disagree, not how far prices scatter, so its intervals
+were far too narrow.)
 
 Key points:
 
@@ -24,12 +29,12 @@ Config (expected keys in the config dict).
 
 
 from pathlib import Path            # artifact save/load paths
-from datetime import timedelta      # day by day recursion for future dates
 import numpy as np                  # vectorised math and quantiles
 import pandas as pd                 # tabular data frame
 import joblib                       # model persistence
 
-from sklearn.ensemble import RandomForestRegressor  # base forest model
+from quantile_forest import RandomForestQuantileRegressor  # quantile regression forest
+from .calibration import calibrate_intervals              # per-horizon band calibration
 
 # Imports the shared base class and column name constants used everywhere
 from .base_forecast_model import BaseForecastModel, DATE_COLUMN, TARGET_COLUMN
@@ -40,7 +45,7 @@ class QRFModel(BaseForecastModel):
     Quantile Random Forest forecaster.
 
     The constructor validates the QRF specific keys in config, stores the
-    quantiles, and prepares a RandomForestRegressor instance with those
+    quantiles, and prepares a RandomForestQuantileRegressor instance with those
     hyperparameters. Feature engineering and input validation are delegated
     to BaseForecastModel.
     """
@@ -66,9 +71,9 @@ class QRFModel(BaseForecastModel):
         # Keep the original configuration dictionary accessible for later use
         self.config = config
 
-        # Build a RandomForestRegressor with the provided hyperparameters
+        # Build a quantile regression forest with the provided hyperparameters
         # (Recreated again in fit() to ensure numeric types are enforced)
-        self.model = RandomForestRegressor(n_estimators = config["n_estimators"],
+        self.model = RandomForestQuantileRegressor(n_estimators = config["n_estimators"],
                                            max_depth = config["max_depth"],
                                            min_samples_split = config["min_samples_split"],
                                            min_samples_leaf = config["min_samples_leaf"],
@@ -78,7 +83,7 @@ class QRFModel(BaseForecastModel):
         # Quantiles to return (e.g., [0.05, 0.5, 0.95])
         self.quantiles = config["quantiles"]
 
-    def fit(self, df: pd.DataFrame, trained_on: str):
+    def fit(self, df: pd.DataFrame, trained_on: str, calibrate: bool = True):
         """
         Fit the model on prepared features/target.
 
@@ -87,8 +92,9 @@ class QRFModel(BaseForecastModel):
             1) Call BaseForecastModel._prepare_training_data(df) -> (df_full, X, y, feature_columns)
             2) Cache feature_columns for later alignment in predict()
             3) Remember last training date (string) for metadata
-            4) Recreate the RandomForestRegressor, casting numerics to int when needed
+            4) Recreate the RandomForestQuantileRegressor, casting numerics to int when needed
             5) Fit on (X, y)
+            6) Calibrate the forecast band on past data (see app/models/calibration.py)
 
         Parameters:
 
@@ -96,6 +102,8 @@ class QRFModel(BaseForecastModel):
                 Raw dataset containing DATE_COLUMN, TARGET_COLUMN, and any exogenous features.
             trained_on : str
                 Optional metadata string (e.g., "combined_csv"), not used in training logic.
+            calibrate : bool
+                Measure the band on past data. False for the copies trained during calibration.
         """
         # Step 1: build full frame and design matrices via the base helper
         df_full, X, y, feature_columns = self._prepare_training_data(df)
@@ -105,10 +113,11 @@ class QRFModel(BaseForecastModel):
 
         # Step 3: record the last observed date as metadata (ISO string)
         self.trained_on = trained_on
-        self.last_trained_date = df[DATE_COLUMN].max().strftime("%Y-%m-%d")
+        self.last_trained_date = df_full[DATE_COLUMN].max().strftime("%Y-%m-%d")
+        self._record_frequency(df_full[DATE_COLUMN])  # business-day or calendar-day steps
 
         # Step 4: instantiate a fresh forest with explicit int casts for robustness
-        self.model = RandomForestRegressor(n_estimators = int(self.config["n_estimators"]),
+        self.model = RandomForestQuantileRegressor(n_estimators = int(self.config["n_estimators"]),
                                            max_depth = self.config["max_depth"],
                                            min_samples_split = int(self.config["min_samples_split"]),
                                            min_samples_leaf = int(self.config["min_samples_leaf"]),
@@ -118,9 +127,16 @@ class QRFModel(BaseForecastModel):
         # Step 5: fit the model
         self.model.fit(X, y)
 
+        # Step 6: calibrate the band so it holds the real price about 90% of the time
+        self.calibration = calibrate_intervals(self, df) if calibrate else None
+
+    def _predict_rows(self, X_matrix: np.ndarray) -> dict:
+        """Quantile predictions for many rows at once (used by calibration)."""
+        return self._rf_quantiles(X_matrix)
+
     def _rf_quantiles(self, X_matrix: np.ndarray) -> dict:
         """
-        Compute empirical quantiles across all trees for each row in X_matrix.
+        Predict the configured quantiles for each row in X_matrix.
 
         Parameters:
 
@@ -131,14 +147,13 @@ class QRFModel(BaseForecastModel):
 
             dict[float, np.ndarray]
                 Mapping from quantile (e.g., 0.05) to an array of predictions
-                of shape (n_rows,). For each row, we aggregate predictions over
-                all trees and take the quantile along axis = 0.
+                of shape (n_rows,), read from the forest's conditional distribution.
         """
-        # Get per tree predictions -> shape (n_trees, n_rows)
-        all_tree_predictions = np.stack([tree.predict(X_matrix) for tree in self.model.estimators_], axis = 0)
+        quantiles = [float(q) for q in self.config["quantiles"]]
 
-        # For each requested quantile, compute np.quantile across the tree axis
-        return {quantiles: np.quantile(all_tree_predictions, quantiles, axis = 0) for quantiles in self.config["quantiles"]}
+        # Shape (n_rows, n_quantiles) - one column per requested quantile
+        predictions = np.asarray(self.model.predict(X_matrix, quantiles = quantiles)).reshape(len(X_matrix), len(quantiles))
+        return {quantile: predictions[:, i] for i, quantile in enumerate(quantiles)}
 
     def predict(self, df: pd.DataFrame, target_date: str) -> dict:
         """
@@ -157,8 +172,10 @@ class QRFModel(BaseForecastModel):
                 For in sample: {"model": "QRF", "date": "...", "lower": None, "median": actual, "upper": None}.
                 For future:    {"model": "QRF", "date": "...", "lower": q05, "median": q50, "upper": q95, "trajectory": [...]}.
         """
+        # Recreate engineered matrices, then check they hold the same features as in training.
+        # The trained column order is kept, so the model always sees features in the right places.
         df_full, _, _, feature_columns = self._prepare_training_data(df)
-        self.feature_columns = feature_columns
+        self._check_feature_columns(feature_columns)
 
         # Work on a copy to avoid accidental mutation of the prepared frame
         df_history = df_full.copy()
@@ -183,7 +200,10 @@ class QRFModel(BaseForecastModel):
                     "median": actual,   # actual observed value
                     "upper": None}
 
-        # Future dates - recursive forecasting day to day
+        # Refuse dates so far ahead that the step-by-step forecast would take minutes
+        self._check_horizon(last_known, target_dt)
+
+        # Future dates - recursive forecasting one step (business or calendar day) at a time
         series = df_history[TARGET_COLUMN].tolist()
 
         # Compute the largest lag to know how many previous values are required
@@ -199,21 +219,32 @@ class QRFModel(BaseForecastModel):
         # Keep the last known row to carry forward static exogenous features if needed
         last_known_row = df_history[self.feature_columns].iloc[-1]
 
-        # Walk forward 1 day at a time until the requested target date is hit
-        current = last_known + timedelta(days = 1)
+        # Walk forward one step at a time until the requested target date is reached.
+        # With business-day data, a weekend target uses the forecast for the Friday before.
+        current = self._next_step(last_known)
         final = None
         trajectory: list[dict] = []   # collect all daily forecasts for downstream plotting
+        step = 0                        # forecast step number (1 = first forecast day)
 
         while current <= target_dt:
             # Build a single engineered row for the future date using lag/rolling buffers
             row = self._feature_row_for_date(current, last_known_row, buffer, recent)
 
-            # Convert to ndarray and get perctree predictions -> quantiles across trees
+            # Convert to ndarray and read the 5%/50%/95% quantiles from the forest
             X_matrix = row.to_numpy()
             prediction = self._rf_quantiles(X_matrix)
 
+            # Put the three quantiles in order; a missing one is an error, not a silent NaN
+            lower_value, median_value, upper_value = self._ordered_interval(
+                float(prediction.get(0.05, [np.nan])[0]),
+                float(prediction.get(0.5, [np.nan])[0]),
+                float(prediction.get(0.95, [np.nan])[0]))
+
+            # Replace the band with the calibrated one when available (see app/models/calibration.py)
+            step += 1
+            lower_value, upper_value = self._band(step, median_value, lower_value, upper_value)
+
             # Use the model's median to advance buffers (recursive strategy)
-            median_value = float(prediction.get(0.5, [np.nan])[0])
 
             # Slide lag buffer and rolling window forward by one day
             buffer = (buffer + [median_value])[-max_lag:]
@@ -223,17 +254,23 @@ class QRFModel(BaseForecastModel):
             # Daily result for this current date - capture canonical 5%/50%/95%
             day_result = {"model": "QRF",
                           "date": current.strftime("%Y-%m-%d"),
-                          "lower": float(prediction.get(0.05, [np.nan])[0]),
+                          "lower": lower_value,
                           "median": median_value,
-                          "upper": float(prediction.get(0.95, [np.nan])[0])}
+                          "upper": upper_value}
             
             trajectory.append(day_result)
             final = day_result
 
-            current += timedelta(days = 1)
+            current = self._next_step(current)  # next business or calendar day
 
-        # Return the last day's forecast (target_dt) and include the full future trajectory
+        # Business-day data with a weekend target straight after the last trading day
+        if final is None:
+            raise ValueError(f"There is no trading day between {last_known.date()} and {target_dt.date()}. "
+                             f"Choose {self._next_step(last_known).date()} or later.")
+
+        # Return the forecast for the target date and include the full future trajectory
         final_with_path = dict(final)
+        final_with_path["date"] = target_dt.strftime("%Y-%m-%d")   # as requested, even on a weekend
         final_with_path["trajectory"] = trajectory
         return final_with_path
 

@@ -51,8 +51,8 @@ namespace CommodityPredictorUI
                     Dispatcher.Invoke(() =>
                     {
                         MessageBox.Show($"Could not start the backend.\n\n{startError.Message}\n\n" +
-                                        "If this is a new computer, try:\n" +
-                                        "  conda env create -f backend/environment.yml -n commodity-predictor",
+                                        "If this is a new computer, see \"Getting started\" in README.md, or try:\n" +
+                                        "  conda env create -f backend/environment.yml",
                                         "Backend Error",
                                         MessageBoxButton.OK,
                                         MessageBoxImage.Error);
@@ -63,14 +63,15 @@ namespace CommodityPredictorUI
         }
 
         /// <summary>
-        /// Application exit hook. Attempts to stop the backend gracefully.
+        /// Application exit hook. Stops the backend before the app closes.
+        /// Synchronous on purpose: with "async void" the app could exit before the
+        /// awaited stop finished, leaving the backend running in the background.
         /// </summary>
-        protected override async void OnExit(ExitEventArgs e)
+        protected override void OnExit(ExitEventArgs e)
         {
             try
             {
-                if (_backendHost is not null)
-                    await _backendHost.StopAsync().ConfigureAwait(false);
+                _backendHost?.Stop();
             }
             catch
             {

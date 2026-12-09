@@ -41,7 +41,9 @@ logger = logging.getLogger("opus_equi") # uses the project’s central logger
 
 
 @router.post("/{model_name}")
-async def train(model_name: str, data_path: str | None = Query(None, description = "Optional path to dataset CSV")):
+# Plain "def" (not "async def"): FastAPI runs it in a worker thread, so slow CSV parsing
+# or model training no longer blocks every other request.
+def train(model_name: str, data_path: str | None = Query(None, description = "Optional path to dataset CSV")):
     """
     Train a model using a CSV dataset and save its artifact.
 

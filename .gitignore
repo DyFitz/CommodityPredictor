@@ -17,8 +17,8 @@ logs/
 
 # Models and data generated
 backend/app/models/*.joblib
-backend/app/data/combined_data.csv
-backend/app/data/combined_data_*.csv
+# Uploaded and combined CSVs (the app recreates this folder)
+backend/app/data/
 !backend/tests/testdata/*.csv
 !backend/tests/testdata/*.json
 !frontend/CommodityPredictorUI.Tests/TestData/*.csv
