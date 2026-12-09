@@ -204,21 +204,25 @@ Then run the WPF app (it will detect the live backend and won't create another o
 
 - **POST /train/{model}**
   - model: "qrf" or "xgb"
-  - response: { "model": "...", "artifact": "...", ... }
+  - response: { "status": "success", "model": "xgb", "saved_to": "<full path>/backend/app/models/xgb.joblib" }
   - training also calibrates the intervals, so it takes longer than before (see Known Limitations)
 
 - **GET /predict/{model}/{YYYY-MM-DD}**
   - query: with_history=true|false (default **true** - response includes observed history series)
-  - response (with history):  
+  - response for a future date (with history):  
     ```json
     {
-      "history": [{ "date": "2024-06-01", "spot_price": 1234.5 }, ...],
-      "forecast": { "date": "2026-06-01", "median": 1200.1, "lower": 1170.2, "upper": 1230.4 },
-      "trajectory": [{ "date": "...", "median": ..., "lower": ..., "upper": ... }, ...],
-      "series": [{ "date": "...", "median": ..., "spot_price": ...}, ...]   // convenience for plotting
+      "model": "XGBoostForecast",
+      "date": "2026-06-02",
+      "lower": 1025.6, "median": 1151.9, "upper": 1229.8,
+      "in_sample": false,
+      "trajectory": [{ "model": "...", "date": "2025-06-02", "lower": ..., "median": ..., "upper": ... }, ...],
+      "history": [{ "date": "2020-01-01", "spot_price": 1177.41 }, ...],
+      "series": [{ "date": "...", "median": ..., "lower": ..., "upper": ..., "in_sample": true }, ...]   // history and forecast in one list, for plotting
     }
     ```
-  - If the target date is inside the observed range, the API returns the actual spot_price and lower/upper = null.
+  - trajectory holds one row per step from the day after the last observed price to the target date.
+  - If the target date is inside the observed range, in_sample is true, median holds the observed spot_price, lower/upper are null and there is no trajectory.
   - Dates more than 366 days after the last observation are refused (HTTP 422).
 
 ---
